@@ -14,13 +14,30 @@ endif()
 # ====================================================================================
 cmake_minimum_required(VERSION 3.13)
 
-set(PICO_BOARD "pico2" CACHE STRING "Pico SDK board target")
-set(PICOGRAPH_BOARD "PICOMEM_M1" CACHE STRING "PicoMEM hardware profile: PICOMEM_M1, PICOMEM_M2, PICOMEM_LP, PICOMEM_15")
+set(PICOGRAPH_BOARD "PICOMEM_M1" CACHE STRING "PicoMEM hardware profile: PICOMEM_M1, PICOMEM_M2, PICOMEM_LP, PICOMEM_15, PICOMEM2")
+set_property(CACHE PICOGRAPH_BOARD PROPERTY STRINGS PICOMEM_M1 PICOMEM_M2 PICOMEM_LP PICOMEM_15 PICOMEM2)
+if(PICOGRAPH_BOARD STREQUAL "PICOMEM2")
+    list(APPEND PICO_BOARD_HEADER_DIRS ${CMAKE_CURRENT_LIST_DIR}/boards)
+    set(PICO_BOARD "picomem2" CACHE STRING "Pico SDK board target")
+    if(NOT PICO_BOARD STREQUAL "picomem2")
+        message(FATAL_ERROR "PICOMEM2 requires PICO_BOARD=picomem2. Use a separate build directory for this board.")
+    endif()
+    set(PICOGRAPH_SYS_CLK_DEFAULT "360000")
+else()
+    set(PICO_BOARD "pico2" CACHE STRING "Pico SDK board target")
+    if(PICO_BOARD STREQUAL "picomem2")
+        message(FATAL_ERROR "PICO_BOARD=picomem2 requires PICOGRAPH_BOARD=PICOMEM2")
+    endif()
+    set(PICOGRAPH_SYS_CLK_DEFAULT "280000")
+endif()
 set(PICOGRAPH_MODULE "CL5429" CACHE STRING "Single module to build into this firmware")
-set(PICOGRAPH_SYS_CLK_KHZ "280000" CACHE STRING "RP2040/RP2350 system clock in kHz")
+set(PICOGRAPH_SYS_CLK_KHZ "${PICOGRAPH_SYS_CLK_DEFAULT}" CACHE STRING "RP2040/RP2350 system clock in kHz")
+if(PICOGRAPH_BOARD STREQUAL "PICOMEM2" AND NOT PICOGRAPH_SYS_CLK_KHZ MATCHES "^(280000|360000)$")
+    message(FATAL_ERROR "PICOMEM2 supports PICOGRAPH_SYS_CLK_KHZ=280000 or 360000")
+endif()
 set(PICOGRAPH_ENABLE_USB_HOST ON CACHE BOOL "Enable TinyUSB host support")
 set(PICOGRAPH_ENABLE_XINPUT ON CACHE BOOL "Enable the TinyUSB XInput host class")
-set(PICOGRAPH_ENABLE_PSRAM ON CACHE BOOL "Enable rp2040-psram support")
+set(PICOGRAPH_ENABLE_PSRAM ON CACHE BOOL "Enable the board's external PSRAM")
 set(PICOGRAPH_ENABLE_DISPLAYLINK ON CACHE BOOL "Enable DisplayLink USB display support")
 set(PICOGRAPH_ENABLE_GC ON CACHE BOOL "Enable GC graphics support")
 set(LOG "0" CACHE STRING "TinyUSB debug log level: 0 off, 1 error, 2 warning, 3 info")
@@ -90,7 +107,7 @@ if(PICOGRAPH_ENABLE_USB_HOST)
     endif()
 endif()
 
-if(PICOGRAPH_ENABLE_PSRAM)
+if(PICOGRAPH_ENABLE_PSRAM AND NOT PICOGRAPH_BOARD STREQUAL "PICOMEM2")
     if(NOT EXISTS ${CMAKE_CURRENT_LIST_DIR}/lib/rp2040-psram/CMakeLists.txt)
         message(FATAL_ERROR "PICOGRAPH_ENABLE_PSRAM requires the lib/rp2040-psram submodule")
     endif()
@@ -166,12 +183,19 @@ target_compile_definitions(picograph PRIVATE
     PICOGRAPH_SAMPLE_IO_BASE=${PICOGRAPH_SAMPLE_IO_BASE}
     PICOGRAPH_SAMPLE_MEM_BASE=${PICOGRAPH_SAMPLE_MEM_BASE}
     PICOGRAPH_SAMPLE_MEM_SNOOP_BASE=${PICOGRAPH_SAMPLE_MEM_SNOOP_BASE}
-    PICO_DEFAULT_UART=0
     PICO_DEFAULT_UART_BAUD_RATE=115200
-    PICO_DEFAULT_UART_TX_PIN=28
-    PICO_DEFAULT_UART_RX_PIN=-1
     PICO_STDIO_USB_CONNECT_WAIT_TIMEOUT_MS=250
 )
+
+if(PICOGRAPH_BOARD STREQUAL "PICOMEM2")
+    target_sources(picograph PRIVATE src/hw/picomem2.cpp)
+else()
+    target_compile_definitions(picograph PRIVATE
+        PICO_DEFAULT_UART=0
+        PICO_DEFAULT_UART_TX_PIN=28
+        PICO_DEFAULT_UART_RX_PIN=-1
+    )
+endif()
 
 if(PICOGRAPH_ENABLE_USB_HOST)
     target_sources(picograph PRIVATE
@@ -193,22 +217,31 @@ else()
 endif()
 
 if(PICOGRAPH_ENABLE_PSRAM)
-    target_sources(picograph PRIVATE
-        src/hw/psram.cpp
-    )
-    target_compile_definitions(picograph PRIVATE
-        PICOGRAPH_ENABLE_PSRAM=1
-        PICOGRAPH_PSRAM_PIO=${PICOGRAPH_PSRAM_PIO}
-        PICOGRAPH_PSRAM_SM=${PICOGRAPH_PSRAM_SM}
-        PICOGRAPH_PSRAM_TARGET_MHZ=${PICOGRAPH_PSRAM_TARGET_MHZ}
-        PSRAM_ASYNC=1
-        PSRAM_ASYNC_DMA_IRQ=1
-        PSRAM_SPINLOCK=1
-        PSRAM_PIN_CS=${PICOGRAPH_PSRAM_PIN_CS}
-        PSRAM_PIN_SCK=${PICOGRAPH_PSRAM_PIN_SCK}
-        PSRAM_PIN_MOSI=${PICOGRAPH_PSRAM_PIN_MOSI}
-        PSRAM_PIN_MISO=${PICOGRAPH_PSRAM_PIN_MISO}
-    )
+    target_compile_definitions(picograph PRIVATE PICOGRAPH_ENABLE_PSRAM=1)
+    if(PICOGRAPH_BOARD STREQUAL "PICOMEM2")
+        target_sources(picograph PRIVATE
+            src/hw/psram_qmi.cpp
+            lib/picomem2_psram/psram.cpp
+        )
+        target_include_directories(picograph PRIVATE ${CMAKE_CURRENT_LIST_DIR}/lib/picomem2_psram)
+        target_link_libraries(picograph hardware_spi)
+    else()
+        target_sources(picograph PRIVATE
+            src/hw/psram.cpp
+        )
+        target_compile_definitions(picograph PRIVATE
+            PICOGRAPH_PSRAM_PIO=${PICOGRAPH_PSRAM_PIO}
+            PICOGRAPH_PSRAM_SM=${PICOGRAPH_PSRAM_SM}
+            PICOGRAPH_PSRAM_TARGET_MHZ=${PICOGRAPH_PSRAM_TARGET_MHZ}
+            PSRAM_ASYNC=1
+            PSRAM_ASYNC_DMA_IRQ=1
+            PSRAM_SPINLOCK=1
+            PSRAM_PIN_CS=${PICOGRAPH_PSRAM_PIN_CS}
+            PSRAM_PIN_SCK=${PICOGRAPH_PSRAM_PIN_SCK}
+            PSRAM_PIN_MOSI=${PICOGRAPH_PSRAM_PIN_MOSI}
+            PSRAM_PIN_MISO=${PICOGRAPH_PSRAM_PIN_MISO}
+        )
+    endif()
 else()
     target_compile_definitions(picograph PRIVATE PICOGRAPH_ENABLE_PSRAM=0)
 endif()
@@ -344,6 +377,14 @@ elseif(PICOGRAPH_BOARD STREQUAL "PICOMEM_15")
         PICOGRAPH_PIO_NEEDS_INVALID_CYCLE=0
         PICO_PIO_USE_GPIO_BASE=1
     )
+elseif(PICOGRAPH_BOARD STREQUAL "PICOMEM2")
+    set(PICOGRAPH_ISA_PIO ${CMAKE_CURRENT_LIST_DIR}/pio/isa_iomem_picomem2.pio)
+    target_compile_definitions(picograph PRIVATE
+        PICOGRAPH_BOARD_PICOMEM2=1
+        PICOGRAPH_MUX_V2=1
+        PICOGRAPH_PIO_NEEDS_INVALID_CYCLE=0
+        PICO_PIO_USE_GPIO_BASE=1
+    )
 else()
     message(FATAL_ERROR "Unknown PICOGRAPH_BOARD=${PICOGRAPH_BOARD}")
 endif()
@@ -369,11 +410,10 @@ if(PICOGRAPH_ENABLE_USB_HOST)
 endif()
 
 if(PICOGRAPH_ENABLE_PSRAM)
-    target_link_libraries(picograph
-        rp2040-psram
-        hardware_dma
-        hardware_sync
-    )
+    target_link_libraries(picograph hardware_sync)
+    if(NOT PICOGRAPH_BOARD STREQUAL "PICOMEM2")
+        target_link_libraries(picograph rp2040-psram hardware_dma)
+    endif()
 endif()
 
 pico_set_program_name(picograph "picograph")

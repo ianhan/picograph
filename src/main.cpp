@@ -8,6 +8,10 @@
 #include "picograph/module.h"
 #include "picograph/picograph_bus.h"
 
+#if PICOGRAPH_BOARD_PICOMEM2
+#include "hw/picomem2.h"
+#endif
+
 #if PICOGRAPH_ENABLE_PSRAM
 #include "picograph/psram.h"
 #endif
@@ -19,14 +23,21 @@
 namespace {
 
 void configure_clock() {
+#if PICOGRAPH_BOARD_PICOMEM2
+    picograph::picomem2_configure_clock();
+#else
     vreg_set_voltage(VREG_VOLTAGE_1_20);
     sleep_ms(10);
     set_sys_clock_khz(PICOGRAPH_SYS_CLK_KHZ, true);
+#endif
 }
 
 }  // namespace
 
 int main() {
+#if PICOGRAPH_BOARD_PICOMEM2
+    picograph::picomem2_init_gpio();
+#endif
     configure_clock();
     stdio_init_all();
 

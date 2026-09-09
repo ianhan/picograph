@@ -1,6 +1,6 @@
 # PicoGraph
 
-PicoGraph is a Pico 2 mounted on a PicoMEM 1.4, running custom firmware that hosts a USB DisplayLink adapter via TinyUSB and emulates PC graphics adapters on the ISA bus. It started out as tooling to snoop and visualize I/O and memory accesses for my FPGA projects, and turned into the first Pico-based ISA video card.
+PicoGraph hosts a USB DisplayLink adapter via TinyUSB and emulates PC graphics adapters on the ISA bus. It started out as tooling to snoop and visualize I/O and memory accesses for my FPGA projects, and turned into the first Pico-based ISA video card. For a PicoMEM v1, it requires soldering a Pico 2. For PicoMEM2, no board work is required.
 
 <img src="docs/images/picograph-side-by-side.jpg" alt="PicoGraph running on PicoMEM hardware" width="960">
 

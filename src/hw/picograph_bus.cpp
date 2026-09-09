@@ -17,6 +17,8 @@
 #include "isa_iomem_noaen.pio.h"
 #elif PICOGRAPH_BOARD_PICOMEM_15
 #include "isa_iomem_m2_v15.pio.h"
+#elif PICOGRAPH_BOARD_PICOMEM2
+#include "isa_iomem_picomem2.pio.h"
 #else
 #error "Unsupported PICOGRAPH_BOARD"
 #endif
@@ -35,12 +37,18 @@ constexpr uint32_t kNoWaitState = 0x00000000u;
 constexpr uint32_t kAddWaitState = 0xffffffffu;
 constexpr uint32_t kReadValue = 0x00ffff00u;
 
-#if PICOGRAPH_BOARD_PICOMEM_15
+#if PICOGRAPH_BOARD_PICOMEM_15 || PICOGRAPH_BOARD_PICOMEM2
 constexpr uint32_t kDoIor = 0x380eu;
 constexpr uint32_t kDoMemr = 0x380cu;
 #else
 constexpr uint32_t kDoIor = 1u;
 constexpr uint32_t kDoMemr = 2u;
+#endif
+
+#if PICOGRAPH_BOARD_PICOMEM2
+// Match MUX_DELAY in ISA-PicoMEM's pm_isa_rp2350_m2_v15.h (02c6f5a).
+constexpr uint32_t kMuxDelay = PICOGRAPH_SYS_CLK_KHZ == 360000 ? 5u : 4u;
+static_assert(!PICO_RP2350A && PICO_PIO_USE_GPIO_BASE, "PICOMEM2 requires RP2350B GPIO support");
 #endif
 
 PIO isa_pio = pio0;
@@ -132,22 +140,43 @@ uint8_t PICOGRAPH_BUS_HOT read_data_bus() {
 }
 
 void PICOGRAPH_BUS_HOT put_wait(bool add_wait_state) {
+#if PICOGRAPH_BOARD_PICOMEM2
+    // PicoMEM2 keeps IOCHRDY under SIO control. The PIO has no wait-state
+    // FIFO word; sending one would be interpreted as the read command.
+    gpio_put(PIN_IORDY, add_wait_state);
+#else
     pio_sm_put(isa_pio, kIsaBusSm, add_wait_state ? kAddWaitState : kNoWaitState);
+#endif
 }
 
 void PICOGRAPH_BUS_HOT finish_without_read() {
     pio_sm_put(isa_pio, kIsaBusSm, 0x00u);
+#if PICOGRAPH_BOARD_PICOMEM2
+    put_wait(false);
+#endif
 }
 
 void PICOGRAPH_BUS_HOT finish_io_read(uint8_t data) {
     pio_sm_put(isa_pio, kIsaBusSm, kDoIor);
+#if PICOGRAPH_BOARD_PICOMEM2
+    // Keep upstream's command, IOCHRDY release, data, completion sequence.
+    // The PIO sets data direction itself; only the byte is sent here.
+    put_wait(false);
+    pio_sm_put(isa_pio, kIsaBusSm, data);
+#else
     pio_sm_put(isa_pio, kIsaBusSm, kReadValue | data);
+#endif
     (void)pio_sm_get_blocking(isa_pio, kIsaBusSm);
 }
 
 void PICOGRAPH_BUS_HOT finish_mem_read(uint8_t data) {
     pio_sm_put(isa_pio, kIsaBusSm, kDoMemr);
+#if PICOGRAPH_BOARD_PICOMEM2
+    put_wait(false);
+    pio_sm_put(isa_pio, kIsaBusSm, data);
+#else
     pio_sm_put(isa_pio, kIsaBusSm, kReadValue | data);
+#endif
     (void)pio_sm_get_blocking(isa_pio, kIsaBusSm);
 }
 
@@ -257,7 +286,7 @@ void picograph_bus_init() {
 
     gpio_init(PIN_AS);
     gpio_set_dir(PIN_AS, GPIO_OUT);
-#if PICOGRAPH_BOARD_PICOMEM_15
+#if PICOGRAPH_BOARD_PICOMEM_15 || PICOGRAPH_BOARD_PICOMEM2
     gpio_put(PIN_AS, SEL_CTRL);
 #else
     gpio_put(PIN_AS, SEL_ADL);
@@ -273,7 +302,7 @@ void picograph_bus_init() {
         gpio_set_dir(i, GPIO_IN);
     }
 
-#if PICOGRAPH_BOARD_PICOMEM_15
+#if PICOGRAPH_BOARD_PICOMEM_15 || PICOGRAPH_BOARD_PICOMEM2
     pio_set_gpio_base(isa_pio, 16);
 #endif
 
@@ -423,6 +452,37 @@ const char *trap_result_name(TrapResult result) {
 [[noreturn]] void PICOGRAPH_BUS_HOT picograph_bus_loop() {
     for (;;) {
         uint32_t cycle;
+#if PICOGRAPH_BOARD_PICOMEM2
+        // PicoMEM2's PIO consumes a fresh delay before every GO. Capture
+        // the control signals and high address in the same GPIO snapshot,
+        // before GO switches the mux to the low address.
+        put_wait(false);
+        pio_sm_put(isa_pio, kIsaBusSm, kMuxDelay);
+        uint32_t pins;
+        do {
+            pins = gpio_get_all();
+            cycle = (pins & control_mask()) >> control_shift();
+            tight_loop_contents();
+        } while (cycle != 0);
+
+        do {
+            pins = gpio_get_all();
+            cycle = (pins & control_mask()) >> control_shift();
+            tight_loop_contents();
+        } while (cycle == 0);
+
+        pio_sm_put(isa_pio, kIsaBusSm, pins);
+
+        // A19-A13 are already on GPIO 27-21, so the memory trap slot is
+        // known before PIO returns the full address. Stretch slow accesses
+        // here, following upstream's early memory wait-state decision.
+        if (cycle == kCycleMemRead || cycle == kCycleMemWrite) {
+            const MemTrap *trap = mem_table[(pins >> (PIN_AD0 + 1)) & 0x7fu];
+            if (trap && trap->add_wait_state) {
+                put_wait(true);
+            }
+        }
+#else
         do {
             cycle = read_cycle_type();
             tight_loop_contents();
@@ -434,6 +494,7 @@ const char *trap_result_name(TrapResult result) {
         } while (cycle == 0);
 
         pio_sm_put(isa_pio, kIsaBusSm, gpio_get_all());
+#endif
 
         uint32_t raw_address = pio_sm_get_blocking(isa_pio, kIsaBusSm);
 

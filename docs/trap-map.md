@@ -46,7 +46,7 @@ Common regions a module can claim:
 - System BIOS area: `0xf0000-0xfffff`
 - EMS page frame examples: `0xd0000-0xdffff` or `0xe0000-0xeffff`
 
-The hardware can trap all of these addresses. Practical use is more limited: video emulation is not useful on PicoMEM 1.x because the board has no display path, and current PicoMEM 1.x hardware does not support ISA DMA memory cycles.
+The hardware can trap all of these addresses. PicoGraph supplies the display path through a USB DisplayLink adapter. PicoMEM 1.x hardware does not support ISA DMA memory cycles.
 
 ## Hardware Signals
 
@@ -57,9 +57,8 @@ The bus layer handles:
 - `MEMR`
 - `MEMW`
 - `IOCHRDY` wait-state insertion
-- One IRQ output line on PicoMEM 1.x hardware
 
-PicoMEM 1.x ignores DMA cycles through `AEN` where that signal is available. PicoMEM LP/no-AEN builds cannot filter DMA the same way. PicoMEM 2 hardware adds capabilities such as DMA and more IRQs, but this template only models the PicoMEM 1.x style trap fabric plus the checked-in PicoMEM 1.5 PIO asset.
+PicoMEM 1.x ignores DMA cycles through `AEN` where that signal is available. PicoMEM LP/no-AEN builds cannot filter DMA the same way. The `PICOMEM2` target uses a dedicated PIO/CPU handshake and direct IOCHRDY control; its additional IRQ and DRQ outputs are initialized inactive.
 
 ## Write Snoops
 
