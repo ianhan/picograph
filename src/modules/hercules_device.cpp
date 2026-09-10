@@ -1,5 +1,6 @@
 #include "picograph/module.h"
 
+#include "framework/vram_dirty.h"
 #include "modules/dlodirty.h"
 #include "pcem_mda_rom.h"
 
@@ -84,6 +85,7 @@ struct ScanlineSnapshot {
 };
 
 hercules_t hercules;
+PhysicalVramDirty<kHercVramSize> vram_dirty;
 GCCOLOR mdacols[256][2][2];
 GCCOLOR cgapal[16];
 GCCOLOR line_buffer[kMaxPcemWidth];
@@ -821,6 +823,7 @@ void hercules_write(uint32_t addr, uint8_t val, void *p)
 {
     hercules_t *h = (hercules_t *)p;
     __atomic_store_n(&h->vram[addr & 0xffffu], val, __ATOMIC_RELAXED);
+    vram_dirty.mark(addr & 0xffffu);
 }
 
 uint8_t hercules_read(uint32_t addr, void *p)
@@ -863,11 +866,11 @@ void __time_critical_func(herc_mem_write)(uint32_t address, uint8_t data)
         return;
     }
     hercules_write(address, data, &hercules);
-    display.request_dirty();
 }
 
 void init()
 {
+    vram_dirty.reset();
     std::memset(&hercules, 0, sizeof(hercules));
     std::memset(hercules.vram, 0, sizeof(hercules.vram));
     std::memset(line_buffer, 0, sizeof(line_buffer));
@@ -904,6 +907,9 @@ void tick()
         (pGC && pGC->bitmap.handle && GCWidth(pGC) > 0 && GCHeight(pGC) > 0) ? &ctx : nullptr;
 
     handle_frame_invalidation();
+    if (vram_dirty.consume([](uint32_t, uint32_t) {})) {
+        display.request_dirty();
+    }
     hercules_advance_state(pCtx);
 
     if (ctx.access_open) {

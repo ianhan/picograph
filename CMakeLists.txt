@@ -41,6 +41,10 @@ set(PICOGRAPH_ENABLE_PSRAM ON CACHE BOOL "Enable the board's external PSRAM")
 set(PICOGRAPH_ENABLE_DISPLAYLINK ON CACHE BOOL "Enable DisplayLink USB display support")
 set(PICOGRAPH_ENABLE_GC ON CACHE BOOL "Enable GC graphics support")
 set(LOG "0" CACHE STRING "TinyUSB debug log level: 0 off, 1 error, 2 warning, 3 info")
+option(PICOGRAPH_LOGGING "Enable firmware console logging" ON)
+if(NOT PICOGRAPH_LOGGING)
+    set(LOG "0" CACHE STRING "TinyUSB debug log level: 0 off, 1 error, 2 warning, 3 info" FORCE)
+endif()
 set(PICOGRAPH_DISPLAYLINK_WIDTH_DEFAULT "720")
 set(PICOGRAPH_DISPLAYLINK_HEIGHT_DEFAULT "400")
 set(PICOGRAPH_DISPLAYLINK_REFRESH_DEFAULT "70")
@@ -178,6 +182,7 @@ target_include_directories(picograph PRIVATE
 
 target_compile_definitions(picograph PRIVATE
     PICOGRAPH_VERSION="${PROJECT_VERSION}"
+    PICOGRAPH_LOGGING=$<BOOL:${PICOGRAPH_LOGGING}>
     PICOGRAPH_SYS_CLK_KHZ=${PICOGRAPH_SYS_CLK_KHZ}
     PICOGRAPH_REALTIME_STATUS=$<BOOL:${PICOGRAPH_REALTIME_STATUS}>
     PICOGRAPH_SAMPLE_IO_BASE=${PICOGRAPH_SAMPLE_IO_BASE}
@@ -418,9 +423,24 @@ endif()
 
 pico_set_program_name(picograph "picograph")
 pico_set_program_version(picograph ${PROJECT_VERSION})
-pico_enable_stdio_uart(picograph 1)
+pico_enable_stdio_uart(picograph ${PICOGRAPH_LOGGING})
 pico_enable_stdio_usb(picograph 0)
 pico_enable_stdio_semihosting(picograph 0)
+if(NOT PICOGRAPH_LOGGING)
+    pico_enable_stdio_rtt(picograph 0)
+    # Keep the SDK's fatal halt behavior without printing a panic message.
+    target_compile_definitions(picograph PRIVATE PICO_PANIC_FUNCTION=)
+    # Remove console calls at their call sites, including argument formatting.
+    # Keep snprintf and other buffer formatting available for device status/UI.
+    # Limit this header to firmware and library sources, leaving SDK stdio intact.
+    get_target_property(PICOGRAPH_QUIET_SOURCES picograph SOURCES)
+    list(APPEND PICOGRAPH_QUIET_SOURCES
+        ${CMAKE_CURRENT_LIST_DIR}/lib/gc/src/gcdlo.c
+        ${CMAKE_CURRENT_LIST_DIR}/lib/tusb_libdlo/src/dlo_usb.c
+    )
+    set_property(SOURCE ${PICOGRAPH_QUIET_SOURCES} APPEND PROPERTY COMPILE_OPTIONS
+        -include ${CMAKE_CURRENT_LIST_DIR}/src/framework/quiet_stdio.h)
+endif()
 pico_add_extra_outputs(picograph)
 
 if(PICO_PLATFORM MATCHES "rp2350")

@@ -8,6 +8,7 @@
 #include "pico/stdlib.h"
 
 #include "modules/dlodirty.h"
+#include "framework/vram_dirty.h"
 #include "mda_font_rom.h"
 
 namespace picograph {
@@ -29,6 +30,7 @@ constexpr unsigned kGlyphWidth = 8;
 constexpr unsigned kFontSlotHeight = 16;
 constexpr unsigned kCrtcAddressMask = 0x3fff;
 constexpr unsigned kMdaCellStorage = kMdaMemSize / 2;
+constexpr unsigned kMdaDirtyBlockShift = 12;
 constexpr int kDisplayGreen = 3;
 constexpr int kDisplayAmber = 4;
 constexpr int kDisplayWhite = 5;
@@ -40,6 +42,8 @@ constexpr int kDisplayWhite = 5;
 constexpr int kMonochromeDisplayColor = PICOGRAPH_MONOCHROME_DISPLAY_COLOR;
 
 uint16_t mda_cells[kMdaCellStorage];
+PhysicalVramDirty<kMdaMemSize, kMdaDirtyBlockShift> vram_dirty;
+uint16_t rendered_cell_words[kCellCount];
 volatile uint8_t dirty_cells[kCellCount];
 volatile uint32_t full_redraw_requests = 1;
 volatile uint32_t attr_high_dirty_requests;
@@ -190,10 +194,32 @@ void __time_critical_func(mark_visible_cell_dirty_from_address)(uint16_t cell_ad
     }
 }
 
-void __time_critical_func(mark_visible_cell_dirty_from_offset)(uint32_t offset)
+void consume_vram_dirty_cells()
 {
-    uint16_t cell_address = (offset >> 1) & kCrtcAddressMask;
-    mark_visible_cell_dirty_from_address(cell_address);
+    uint32_t dirty_pages = 0;
+    vram_dirty.consume([&dirty_pages](uint32_t first, uint32_t end) {
+        for (uint32_t offset = first; offset < end; offset += 1u << kMdaDirtyBlockShift) {
+            dirty_pages |= 1u << (offset >> kMdaDirtyBlockShift);
+        }
+    });
+    if (dirty_pages == 0) {
+        return;
+    }
+
+    // A 4 KiB page covers almost the whole text screen. Compare its visible
+    // cells on core 0 so a single character still redraws only that cell.
+    uint16_t start = crtc_start_address();
+    for (unsigned cell = 0; cell < kCellCount; ++cell) {
+        uint16_t cell_address = (start + cell) & kCrtcAddressMask;
+        unsigned page = ((uint32_t)cell_address * sizeof(uint16_t)) >> kMdaDirtyBlockShift;
+        if ((dirty_pages & (1u << page)) == 0) {
+            continue;
+        }
+        uint16_t word = __atomic_load_n(&mda_cells[cell_address], __ATOMIC_ACQUIRE);
+        if (word != rendered_cell_words[cell]) {
+            mark_cell_dirty(cell);
+        }
+    }
 }
 
 void mark_cursor_cell_dirty()
@@ -253,7 +279,7 @@ void __time_critical_func(mda_mem_write)(uint32_t address, uint8_t data)
     }
 
     __atomic_store_n(&mda_cells[offset >> 1], new_word, __ATOMIC_RELEASE);
-    mark_visible_cell_dirty_from_offset(offset);
+    vram_dirty.mark(offset);
 }
 
 void __time_critical_func(write_crtc_data)(uint8_t data)
@@ -477,6 +503,9 @@ void draw_cell(DloDirtyDisplay::RenderContext *ctx, unsigned cell, uint8_t phase
     uint16_t start = crtc_start_address();
     uint16_t cell_address = (start + cell) & kCrtcAddressMask;
     uint16_t word = __atomic_load_n(&mda_cells[cell_address], __ATOMIC_ACQUIRE);
+    // Remember the word this draw actually uses, rather than a word observed
+    // while draining damage: the ISA producer can write again between them.
+    rendered_cell_words[cell] = word;
     uint8_t ch = (uint8_t)word;
     uint8_t attr = (uint8_t)(word >> 8);
     bool blink_enabled = (mda_control_reg & 0x20u) != 0;
@@ -526,6 +555,7 @@ void render_mda()
         return;
     }
 
+    consume_vram_dirty_cells();
     DloDirtyDisplay::RenderContext ctx = {pGC, false, false};
     uint32_t redraw_requests = __atomic_load_n(&full_redraw_requests, __ATOMIC_ACQUIRE);
     uint32_t attr_dirty_requests = __atomic_load_n(&attr_high_dirty_requests, __ATOMIC_ACQUIRE);
@@ -605,12 +635,14 @@ void render_mda()
 
 void init()
 {
+    vram_dirty.reset();
     reset_crtc();
     for (uint32_t i = 0; i < kMdaCellStorage; ++i) {
         mda_cells[i] = 0;
     }
     for (unsigned cell = 0; cell < kCellCount; ++cell) {
         mda_cells[cell] = 0x0700u | ' ';
+        rendered_cell_words[cell] = 0;
     }
     mark_all_cells_dirty();
     request_full_redraw();

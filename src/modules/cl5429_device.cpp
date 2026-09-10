@@ -1,6 +1,7 @@
 #include "picograph/module.h"
 
 #include "framework/scanout_shared.h"
+#include "framework/vram_dirty.h"
 #include "modules/dlodirty.h"
 #include "pcem_cl5429_bios_rom.h"
 
@@ -187,11 +188,15 @@ struct Vga {
 using RenderContext = DloDirtyDisplay::RenderContext;
 
 Vga vga;
+// Preserve the frame-latched cursor bitmap base; the renderer advances its
+// working hwcursor_latch.addr while scanning the cursor's rows.
+Vga::Cursor hwcursor_frame;
 uint8_t vga_rotate[8][256];
 uint8_t edatlookup[4][4];
 GCCOLOR pallook256[256];
 GCCOLOR line_buffer[kMaxVgaWidth];
 DloDirtyDisplay display;
+PhysicalVramDirty<kVgaVramSize> vram_dirty;
 scanout::DeferredTiming deferred_timing;
 
 int xsize = 1;
@@ -513,11 +518,13 @@ inline void __time_critical_func(vram_store)(uint32_t addr, uint8_t val)
     if constexpr (kVramTierEnabled) {
         if (masked >= kVramInternalSize) {
             tier_write8(masked, val);
+            vram_dirty.mark(masked, get_core_num());
             return;
         }
     }
 #endif
     __atomic_store_n(&vga.vram[masked], val, __ATOMIC_RELAXED);
+    vram_dirty.mark(masked, get_core_num());
 }
 
 inline bool __time_critical_func(vram_store_changed)(uint32_t addr, uint8_t val)
@@ -530,6 +537,7 @@ inline bool __time_critical_func(vram_store_changed)(uint32_t addr, uint8_t val)
         // halves the transactions in a stretched ISA cycle.
         if (masked >= kVramInternalSize) {
             tier_write8(masked, val);
+            vram_dirty.mark(masked, get_core_num());
             return true;
         }
     }
@@ -539,6 +547,7 @@ inline bool __time_critical_func(vram_store_changed)(uint32_t addr, uint8_t val)
         return false;
     }
     __atomic_store_n(&vga.vram[masked], val, __ATOMIC_RELAXED);
+    vram_dirty.mark(masked, get_core_num());
     return true;
 }
 
@@ -1014,7 +1023,11 @@ void draw_current_line(RenderContext *ctx, Vga *e)
     if (display.render_frame) {
         display.ensure_draw_page_ready_for_partial(ctx);
     }
-    if (!e->hwcursor_on && should_skip_current_line_render(e)) {
+    // Always let the display consume pending damage, including when a cursor
+    // starts on line zero. That prepares/clones a partial draw page before the
+    // cursor's forced decode can write into it.
+    bool skip_line = should_skip_current_line_render(e);
+    if (!e->hwcursor_on && skip_line) {
         advance_current_line_without_render(e);
         return;
     }
@@ -1089,6 +1102,7 @@ void publish_frame(Vga *e)
     e->frames++;
     e->video_res_x = xsize;
     e->video_res_y = ysize + 1;
+#if PICOGRAPH_LOGGING
     static uint32_t last_mode_sig;
     uint32_t mode_sig = (uint32_t)width ^ ((uint32_t)source_height << 11) ^
                         ((uint32_t)e->truecolor_bpp << 22) ^ ((uint32_t)e->writemode << 27) ^
@@ -1114,6 +1128,7 @@ void publish_frame(Vga *e)
                e->miscout, e->seqregs[0x0b], e->seqregs[0x0c], e->seqregs[0x0d], e->seqregs[0x0e],
                e->seqregs[0x1b], e->seqregs[0x1c], e->seqregs[0x1d], e->seqregs[0x1e], e->seqregs[1]);
     }
+#endif
     if (!(e->gdcreg[6] & 1) && !(e->attrregs[0x10] & 1)) {
         e->video_res_x /= (e->seqregs[1] & 1) ? 8 : 9;
         e->video_res_y /= (e->crtc[9] & 31) + 1;
@@ -1284,6 +1299,7 @@ uint32_t vga_poll(Vga *e, RenderContext *ctx)
         e->scrollcache = e->attrregs[0x13] & 7;
         e->linecountff = 0;
         e->hwcursor_latch = e->hwcursor;
+        hwcursor_frame = e->hwcursor_latch;
         e->hwcursor_on = 0;
     }
     if (e->sc == (e->crtc[10] & 31)) {
@@ -1381,11 +1397,6 @@ int __time_critical_func(mark_text_cell_dirty)(uint32_t cell)
     return scanout::mark_text_cell_dirty(vga, display, kMaxVgaLines, mode_inactive, cell);
 }
 
-int __time_critical_func(mark_text_vram_write_dirty)(uint32_t address)
-{
-    return scanout::mark_text_vram_write_dirty(address, [](uint32_t cell) { return mark_text_cell_dirty(cell); });
-}
-
 void __time_critical_func(mark_cursor_cells_dirty)(uint32_t old_cell, uint32_t new_cell)
 {
     if ((vga.gdcreg[6] & 1) || (vga.attrregs[0x10] & 1) || (vga.crtc[10] & 0x20)) {
@@ -1430,13 +1441,6 @@ bool __time_critical_func(crtc_reg_affects_pixels)(uint8_t index)
     default:
         return false;
     }
-}
-
-int __time_critical_func(mark_graphics_vram_write_dirty)(uint32_t address)
-{
-    bool mode_inactive = !(vga.gdcreg[6] & 1) || vga.chain4;
-    return scanout::mark_graphics_vram_write_dirty(vga, display, kMaxVgaLines, mode_inactive,
-                                                   [address] { return normalize_vram_address(address, nullptr); });
 }
 
 bool __time_critical_func(vga_write)(uint32_t addr, uint8_t val, bool track_changes)
@@ -1710,7 +1714,9 @@ void cl_write_sequencer_data(uint8_t val)
             vga.packed_chain4 = val & 1u;
             cl_recalc_mapping(&vga);
             request_timing_recalc();
-            request_display_dirty();
+            if (old != val) {
+                request_display_dirty();
+            }
             break;
         case 0x10:
             vga.hwcursor.x = ((int)val << 3) | ((vga.seqaddr >> 5) & 7);
@@ -1761,7 +1767,11 @@ void cl_write_sequencer_data(uint8_t val)
             request_timing_recalc();
             break;
         }
-        if (old != val) {
+        // Cursor registers already invalidate their spans. PLL and CPU-side
+        // mapping registers do not change the stored display pixels.
+        // Extended aliases can also overwrite SR1, which scanout reads
+        // directly, without invoking its legacy register side effects.
+        if ((vga.seqaddr & 0x1f) == 1 && old != val) {
             request_display_dirty();
         }
         return;
@@ -1954,7 +1964,14 @@ void cl_write_graphics_data(uint8_t val)
             index == 0x0b) {
             request_timing_recalc();
         }
-        request_display_dirty();
+        // Read/write modes, bank switches and blitter setup affect subsequent
+        // VRAM accesses, not the displayed image. Preserve the unmasked side
+        // effects above; mirrored registers still select rendering formats.
+        uint8_t stored_index = index & 0x3f;
+        if ((stored_index == 5 && ((old ^ val) & 0x60)) ||
+            (stored_index == 6 && ((old ^ val) & 0x01))) {
+            request_display_dirty();
+        }
     }
 }
 
@@ -2153,7 +2170,7 @@ void __time_critical_func(cl_blit_exec)(Vga::Blt &blt, uint32_t cpu_dat, int cou
             blt.y_count = (blt.mode & 1) ? ((blt.y_count - 1) & 7) : ((blt.y_count + 1) & 7);
             --blt.height_internal;
             if (blt.height_internal == 0xffffu) {
-                request_display_dirty();
+                // Each actual destination store already published damage.
                 return;
             }
             if (blt.mode & 0x04) {
@@ -2615,10 +2632,8 @@ void __time_critical_func(vga_mem_write)(uint32_t address, uint8_t data)
         return;
     }
     uint32_t offset = cl_banked_offset(address);
-    scanout::mem_write(display, offset, data,
-                       [](uint32_t a, uint8_t d, bool track) { return vga_write(a, d, track); },
-                       [](uint32_t) { return kDirtyUnmapped; },
-                       [](uint32_t) { return kDirtyUnmapped; });
+    scanout::mem_write(offset, data,
+                       [](uint32_t a, uint8_t d, bool track) { return vga_write(a, d, track); });
 }
 
 bool __time_critical_func(vga_rom_read)(uint32_t address, uint8_t *data)
@@ -2669,7 +2684,9 @@ void build_tables()
 void init()
 {
     std::memset(&vga, 0, sizeof(vga));
+    hwcursor_frame = {};
     std::memset(line_buffer, 0, sizeof(line_buffer));
+    vram_dirty.reset();
     display.reset(kMaxVgaWidth, kMaxVgaLines, line_buffer, "cl5429");
     deferred_timing.handled = 0;
     __atomic_store_n(&deferred_timing.requested, 0u, __ATOMIC_RELEASE);
@@ -2748,6 +2765,78 @@ void init()
            (unsigned long)(kVgaRomBase + kVgaRomSize - 1));
 }
 
+scanout::PlanarDirtyLayout current_dirty_layout()
+{
+    bool text = !(vga.gdcreg[6] & 1) && !(vga.attrregs[0x10] & 1);
+    bool identity_remap = (vga.crtc[0x17] & 3) == 3 &&
+        ((vga.crtc[0x14] & 0x40) ? vga.packed_chain4 != 0 : (vga.crtc[0x17] & 0x40) != 0);
+    if (text || !identity_remap || vga.interlace || vga.linedbl ||
+        (vga.crtc[8] & 0x1f) || (vga.crtc[0x17] & 4) ||
+        vga.hdisp <= 0 || vga.rowoffset <= 0 ||
+        vga.split <= vga.dispend || vga.dispend > (int)kMaxVgaLines) {
+        return {};
+    }
+
+    // Match vga_poll's latched display address, including the Cirrus extension
+    // and byte panning. CPU bank registers do not participate in scanout.
+    uint32_t start = (((uint32_t)vga.crtc[0x0c] << 8) | vga.crtc[0x0d]) +
+                     ((vga.crtc[8] & 0x60u) >> 5);
+    start |= ((uint32_t)(vga.crtc[0x1b] & 0x01) << 16) |
+             ((uint32_t)(vga.crtc[0x1b] & 0x0c) << 15);
+    start <<= 2;
+
+    unsigned width = current_line_width(&vga);
+    uint64_t fetched_bytes;
+    if (vga.truecolor_bpp) {
+        fetched_bytes = (uint64_t)(width + ((vga.scrollcache & 6u) >> 1)) *
+                        truecolor_bytes_per_pixel(&vga);
+    } else if ((vga.seqregs[7] & 1) || (vga.gdcreg[5] & 0x40)) {
+        unsigned pixels_per_group = vga.lowres ? 8u : 4u;
+        unsigned scroll = vga.lowres ? (vga.scrollcache & 6u) : ((vga.scrollcache & 6u) >> 1);
+        fetched_bytes = ((width + scroll + pixels_per_group - 1u) / pixels_per_group) * 4u;
+    } else {
+        fetched_bytes = ((uint64_t)(unsigned)vga.hdisp + ((vga.scrollcache & 7) ? 1u : 0u)) * 4u;
+    }
+    uint32_t limit = std::min(vga.vram_limit, std::min(vga.vrammask, vga.vram_display_mask) + 1u);
+    return scanout::linear_dirty_layout(display, kMaxVgaLines, start,
+                                        (uint64_t)(unsigned)vga.rowoffset * 8u,
+                                        (unsigned)vga.rowcount + 1u, fetched_bytes, limit);
+}
+
+bool mark_cursor_bitmap_dirty(uint32_t first, uint32_t end, const Vga::Cursor &cursor)
+{
+    if (!cursor.ena || cursor.ysize <= 0) {
+        return false;
+    }
+    uint32_t base = cursor.addr & vga.vrammask;
+    uint32_t bytes = cursor.ysize == 64 ? 1024u : 256u;
+    uint32_t tail = std::min(bytes, vga.vrammask + 1u - base);
+    bool overlaps = (first < base + tail && end > base) ||
+                    (tail < bytes && first < bytes - tail && end > 0);
+    if (overlaps) {
+        mark_cursor_span_dirty(cursor.y, cursor.ysize);
+    }
+    return overlaps;
+}
+
+void consume_display_vram_dirty()
+{
+    scanout::PlanarDirtyLayout layout;
+    bool prepared = false;
+    scanout::consume_vram_dirty(vram_dirty, display, [&](uint32_t first, uint32_t end) {
+        if (!prepared) {
+            layout = current_dirty_layout();
+            prepared = true;
+        }
+        // Cursor storage is separate from framebuffer rows. Marking these
+        // spans also prepares/clones the draw page for a cursor-only update.
+        bool cursor = mark_cursor_bitmap_dirty(first, end, vga.hwcursor);
+        cursor |= mark_cursor_bitmap_dirty(first, end, hwcursor_frame);
+        int mapped = scanout::mark_planar_dirty_range(layout, display, first, end);
+        return mapped == kDirtyNoVisibleChange && cursor ? kDirtyMapped : mapped;
+    });
+}
+
 void tick()
 {
     scanout::tick(display,
@@ -2756,6 +2845,7 @@ void tick()
 #if PICOGRAPH_ENABLE_PSRAM
                       handle_pending_blit();
 #endif
+                      consume_display_vram_dirty();
                   },
                   [](RenderContext *ctx) { vga_advance_state(ctx); });
 }

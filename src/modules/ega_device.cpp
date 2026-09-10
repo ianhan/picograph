@@ -1,6 +1,7 @@
 #include "picograph/module.h"
 
 #include "framework/scanout_shared.h"
+#include "framework/vram_dirty.h"
 #include "modules/dlodirty.h"
 #include "pcem_ega_bios_rom.h"
 
@@ -134,6 +135,7 @@ GCCOLOR pallook16[256];
 GCCOLOR pallook64[256];
 GCCOLOR line_buffer[kMaxEgaWidth];
 DloDirtyDisplay display;
+PhysicalVramDirty<kEgaVramSize> vram_dirty;
 scanout::DeferredTiming deferred_timing;
 
 int egaswitchread;
@@ -277,19 +279,9 @@ inline uint8_t __time_critical_func(vram_load)(uint32_t addr)
     return scanout::vram_load(ega, addr);
 }
 
-inline void __time_critical_func(vram_store)(uint32_t addr, uint8_t val)
-{
-    scanout::vram_store(ega, addr, val);
-}
-
-inline bool __time_critical_func(vram_store_changed)(uint32_t addr, uint8_t val)
-{
-    return scanout::vram_store_changed(ega, addr, val);
-}
-
 inline void __time_critical_func(vram_store_write)(uint32_t addr, uint8_t val, bool track_changes, bool *changed)
 {
-    scanout::vram_store_write(ega, addr, val, track_changes, changed);
+    scanout::vram_store_write(ega, addr, val, track_changes, changed, vram_dirty);
 }
 
 unsigned text_char_width(const Ega *e)
@@ -850,11 +842,6 @@ int __time_critical_func(mark_text_cell_dirty)(uint32_t cell)
     return scanout::mark_text_cell_dirty(ega, display, kMaxEgaLines, mode_inactive, cell);
 }
 
-int __time_critical_func(mark_text_vram_write_dirty)(uint32_t address)
-{
-    return scanout::mark_text_vram_write_dirty(address, [](uint32_t cell) { return mark_text_cell_dirty(cell); });
-}
-
 void __time_critical_func(mark_cursor_cells_dirty)(uint32_t old_cell, uint32_t new_cell)
 {
     if ((ega.gdcreg[6] & 1) || (ega.crtc[10] & 0x20)) {
@@ -914,13 +901,6 @@ bool __time_critical_func(crtc_reg_affects_pixels)(uint8_t index)
     default:
         return false;
     }
-}
-
-int __time_critical_func(mark_graphics_vram_write_dirty)(uint32_t address)
-{
-    bool mode_inactive = !(ega.gdcreg[6] & 1);
-    return scanout::mark_graphics_vram_write_dirty(ega, display, kMaxEgaLines, mode_inactive,
-                                                   [address] { return normalize_vram_address(address, nullptr); });
 }
 
 bool __time_critical_func(ega_write)(uint32_t addr, uint8_t val, bool track_changes)
@@ -1225,10 +1205,8 @@ void __time_critical_func(ega_mem_write)(uint32_t address, uint8_t data)
     if (!ega_vram_active(address)) {
         return;
     }
-    scanout::mem_write(display, address, data,
-                       [](uint32_t a, uint8_t d, bool track) { return ega_write(a, d, track); },
-                       [](uint32_t a) { return mark_text_vram_write_dirty(a); },
-                       [](uint32_t a) { return mark_graphics_vram_write_dirty(a); });
+    scanout::mem_write(address, data,
+                       [](uint32_t a, uint8_t d, bool track) { return ega_write(a, d, track); });
 }
 
 bool __time_critical_func(ega_rom_read)(uint32_t address, uint8_t *data)
@@ -1279,6 +1257,7 @@ void init()
 {
     std::memset(&ega, 0, sizeof(ega));
     std::memset(line_buffer, 0, sizeof(line_buffer));
+    vram_dirty.reset();
     display.reset(kMaxEgaWidth, kMaxEgaLines, line_buffer, "ega");
     deferred_timing.handled = 0;
     __atomic_store_n(&deferred_timing.requested, 0u, __ATOMIC_RELEASE);
@@ -1311,7 +1290,14 @@ void init()
 void tick()
 {
     scanout::tick(display,
-                  [] { handle_deferred_requests(); },
+                  [] {
+                      handle_deferred_requests();
+                      scanout::consume_planar_vram_dirty(vram_dirty, display,
+                          [] {
+                              return scanout::planar_dirty_layout(
+                                  ega, display, kMaxEgaLines, !(ega.gdcreg[6] & 1));
+                          });
+                  },
                   [](RenderContext *ctx) { ega_advance_state(ctx); });
 }
 

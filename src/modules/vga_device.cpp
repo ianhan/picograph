@@ -125,6 +125,7 @@ uint8_t edatlookup[4][4];
 GCCOLOR pallook256[256];
 GCCOLOR line_buffer[kMaxVgaWidth];
 DloDirtyDisplay display;
+PhysicalVramDirty<kVgaVramSize> vram_dirty;
 scanout::DeferredTiming deferred_timing;
 
 int xsize = 1;
@@ -257,19 +258,9 @@ inline uint8_t __time_critical_func(vram_load)(uint32_t addr)
     return scanout::vram_load(vga, addr);
 }
 
-inline void __time_critical_func(vram_store)(uint32_t addr, uint8_t val)
-{
-    scanout::vram_store(vga, addr, val);
-}
-
-inline bool __time_critical_func(vram_store_changed)(uint32_t addr, uint8_t val)
-{
-    return scanout::vram_store_changed(vga, addr, val);
-}
-
 inline void __time_critical_func(vram_store_write)(uint32_t addr, uint8_t val, bool track_changes, bool *changed)
 {
-    scanout::vram_store_write(vga, addr, val, track_changes, changed);
+    scanout::vram_store_write(vga, addr, val, track_changes, changed, vram_dirty);
 }
 
 unsigned text_char_width(const Vga *e)
@@ -715,6 +706,7 @@ void publish_frame(Vga *e)
     }
 }
 
+
 uint32_t vga_poll(Vga *e, RenderContext *ctx)
 {
     int x;
@@ -904,11 +896,6 @@ int __time_critical_func(mark_text_cell_dirty)(uint32_t cell)
     return scanout::mark_text_cell_dirty(vga, display, kMaxVgaLines, mode_inactive, cell);
 }
 
-int __time_critical_func(mark_text_vram_write_dirty)(uint32_t address)
-{
-    return scanout::mark_text_vram_write_dirty(address, [](uint32_t cell) { return mark_text_cell_dirty(cell); });
-}
-
 void __time_critical_func(mark_cursor_cells_dirty)(uint32_t old_cell, uint32_t new_cell)
 {
     if ((vga.gdcreg[6] & 1) || (vga.attrregs[0x10] & 1) || (vga.crtc[10] & 0x20)) {
@@ -972,13 +959,6 @@ bool __time_critical_func(crtc_reg_affects_pixels)(uint8_t index)
     }
 }
 
-int __time_critical_func(mark_graphics_vram_write_dirty)(uint32_t address)
-{
-    bool mode_inactive = !(vga.gdcreg[6] & 1) || vga.chain4;
-    return scanout::mark_graphics_vram_write_dirty(vga, display, kMaxVgaLines, mode_inactive,
-                                                   [address] { return normalize_vram_address(address, nullptr); });
-}
-
 bool __time_critical_func(vga_write)(uint32_t addr, uint8_t val, bool track_changes)
 {
     uint8_t vala, valb, valc, vald;
@@ -988,6 +968,17 @@ bool __time_critical_func(vga_write)(uint32_t addr, uint8_t val, bool track_chan
     addr = normalize_vram_write_address(addr, &writemask2);
     if (addr >= vga.vram_limit) {
         return false;
+    }
+
+    // Plain writes need no rotate, latch merge, or set/reset calculation.
+    // Use the normalized plane mask, including chain-4's address selection.
+    if (vga.writemode == 0 && (vga.gdcreg[3] & 0x1f) == 0 &&
+        vga.gdcreg[8] == 0xff && (vga.gdcreg[1] & writemask2) == 0) {
+        if (writemask2 & 1) vram_store_write(addr, val, track_changes, &changed);
+        if (writemask2 & 2) vram_store_write(addr | 1u, val, track_changes, &changed);
+        if (writemask2 & 4) vram_store_write(addr | 2u, val, track_changes, &changed);
+        if (writemask2 & 8) vram_store_write(addr | 3u, val, track_changes, &changed);
+        return changed;
     }
 
     switch (vga.writemode) {
@@ -1395,10 +1386,8 @@ void __time_critical_func(vga_mem_write)(uint32_t address, uint8_t data)
     if (!vga_vram_active(address)) {
         return;
     }
-    scanout::mem_write(display, address, data,
-                       [](uint32_t a, uint8_t d, bool track) { return vga_write(a, d, track); },
-                       [](uint32_t a) { return mark_text_vram_write_dirty(a); },
-                       [](uint32_t a) { return mark_graphics_vram_write_dirty(a); });
+    scanout::mem_write(address, data,
+                       [](uint32_t a, uint8_t d, bool track) { return vga_write(a, d, track); });
 }
 
 bool __time_critical_func(vga_rom_read)(uint32_t address, uint8_t *data)
@@ -1448,6 +1437,7 @@ void build_tables()
 
 void init()
 {
+    vram_dirty.reset();
     std::memset(&vga, 0, sizeof(vga));
     std::memset(line_buffer, 0, sizeof(line_buffer));
     display.reset(kMaxVgaWidth, kMaxVgaLines, line_buffer, "vga");
@@ -1483,10 +1473,26 @@ void init()
            (unsigned long)(kVgaRomBase + kVgaRomSize - 1));
 }
 
+scanout::PlanarDirtyLayout current_dirty_layout()
+{
+    uint32_t fetched_bytes = 0;
+    if (vga.gdcreg[5] & 0x40) {
+        unsigned pixels_per_group = vga.lowres ? 8u : 4u;
+        unsigned scroll = vga.lowres ? (vga.scrollcache & 6) : ((vga.scrollcache & 6) >> 1);
+        fetched_bytes = ((current_line_width(&vga) + scroll + pixels_per_group - 1u) /
+                         pixels_per_group) * 4u;
+    }
+    return scanout::planar_dirty_layout(vga, display, kMaxVgaLines,
+                                        !(vga.gdcreg[6] & 1) || vga.chain4, fetched_bytes);
+}
+
 void tick()
 {
     scanout::tick(display,
-                  [] { handle_deferred_requests(); },
+                  [] {
+                      handle_deferred_requests();
+                      scanout::consume_planar_vram_dirty(vram_dirty, display, current_dirty_layout);
+                  },
                   [](RenderContext *ctx) { vga_advance_state(ctx); });
 }
 

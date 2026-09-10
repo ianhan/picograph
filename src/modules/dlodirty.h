@@ -26,9 +26,8 @@ public:
 
     void request_dirty();
     void set_content_dirty();
-    // Called from the ISA bus trap path on core 1 for every VRAM write; defined
-    // inline so they compile into the RAM-resident callers instead of living in
-    // flash, where an XIP miss can stall core 1 past the bus engagement deadline.
+    // Display-side state. VRAM writes publish physical damage separately;
+    // register writes can still request invalidation directly from core 1.
     bool content_dirty_pending() const
     {
         return __atomic_load_n(&content_dirty_, __ATOMIC_ACQUIRE) != 0;
@@ -39,7 +38,6 @@ public:
     }
     bool take_content_dirty();
     bool take_full_render_dirty();
-    void clear_dirty_line_marks();
 
     void mark_line_dirty(unsigned line);
     void mark_line_range_dirty(unsigned first_line, unsigned end_line);
@@ -219,7 +217,6 @@ private:
     volatile uint32_t line_dirty_next_version_ = 1;
     volatile uint32_t content_dirty_ = 1;
     volatile uint32_t full_render_dirty_ = 1;
-    volatile uint32_t dirty_line_marks_ = 0;
 };
 
 }  // namespace picograph

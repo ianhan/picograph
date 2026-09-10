@@ -71,7 +71,6 @@ void DloDirtyDisplay::reset(unsigned max_width, unsigned max_lines, GCCOLOR *lin
     __atomic_store_n(&line_dirty_next_version_, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&content_dirty_, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&full_render_dirty_, 1u, __ATOMIC_RELEASE);
-    __atomic_store_n(&dirty_line_marks_, 0u, __ATOMIC_RELEASE);
 
     first_line = 0;
     source_width = 0;
@@ -429,11 +428,6 @@ bool DloDirtyDisplay::take_full_render_dirty()
     return __atomic_exchange_n(&full_render_dirty_, 0u, __ATOMIC_ACQ_REL) != 0;
 }
 
-void DloDirtyDisplay::clear_dirty_line_marks()
-{
-    __atomic_store_n(&dirty_line_marks_, 0u, __ATOMIC_RELEASE);
-}
-
 uint32_t __time_critical_func(DloDirtyDisplay::next_dirty_version)()
 {
     uint32_t version = __atomic_add_fetch(&line_dirty_next_version_, 1u, __ATOMIC_ACQ_REL);
@@ -464,13 +458,8 @@ void __time_critical_func(DloDirtyDisplay::mark_line_range_dirty)(unsigned first
     }
 
     end = std::min<unsigned>(end, max_lines_);
-    unsigned count = end - first;
-    uint32_t total = __atomic_add_fetch(&dirty_line_marks_, count, __ATOMIC_ACQ_REL);
-    if (total > max_lines_ * 2u) {
-        request_dirty();
-        return;
-    }
-
+    // A physical block may be consumed repeatedly while the host updates it.
+    // Repeated marks advance versions without widening damage to the frame.
     uint32_t version = next_dirty_version();
     for (unsigned line = first; line < end; ++line) {
         mark_line_dirty_with_version(line, version);
@@ -1433,7 +1422,6 @@ void DloDirtyDisplay::publish_frame(int new_first_line,
                    new_vertical_scale != vertical_scale;
     bool dirty = take_content_dirty();
     bool full_dirty = take_full_render_dirty();
-    clear_dirty_line_marks();
     bool draw_page_needs_current_contents =
         pages_ready &&
         draw_page < kPageCount &&

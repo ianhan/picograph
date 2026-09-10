@@ -6,12 +6,13 @@
 #include "hardware/timer.h"
 
 #include "modules/dlodirty.h"
+#include "framework/vram_dirty.h"
 
 extern "C" PGC GCDisplay(void);
 
 // Shared scaffolding for the scanline display modules (EGA, VGA, CL5429):
 // the real-time pacing engine, wall-clock status extrapolation, VRAM store
-// helpers, dirty-line mapping, and the ISA memory-write trap body. The
+// helpers, display-core dirty-line mapping, and the ISA memory-write trap body. The
 // PCem-derived emulation (register semantics, write modes, renderers) stays
 // in the modules; everything here is picograph plumbing that used to be
 // copied into each of them.
@@ -231,6 +232,26 @@ PICOGRAPH_SCANOUT_INLINE void vram_store_write(Dev &dev, uint32_t addr, uint8_t 
     }
 }
 
+// Publication uses the physical byte actually stored, after VGA addressing and
+// plane selection. ISA writers use bank 1; a module with another producer must
+// select that producer's bank explicitly. No display state is consulted here.
+template <typename Dev, typename Dirty>
+PICOGRAPH_SCANOUT_INLINE void vram_store_write(Dev &dev, uint32_t addr, uint8_t val,
+                                              bool track_changes, bool *changed,
+                                              Dirty &dirty, unsigned producer = 1)
+{
+    if (track_changes) {
+        bool stored = vram_store_changed(dev, addr, val);
+        *changed |= stored;
+        if (stored) {
+            dirty.mark(addr & dev.vrammask, producer);
+        }
+    } else {
+        vram_store(dev, addr, val);
+        dirty.mark(addr & dev.vrammask, producer);
+    }
+}
+
 /* ---- dirty-line mapping ------------------------------------------------ */
 
 // Map a text cell index to the display lines it covers. mode_inactive is the
@@ -294,119 +315,139 @@ PICOGRAPH_SCANOUT_INLINE int mark_text_cell_dirty(Dev &dev,
     return kDirtyMapped;
 }
 
-// Map a VRAM write in the text window to its cell, then to display lines.
-template <typename TextCellFn>
-PICOGRAPH_SCANOUT_INLINE int mark_text_vram_write_dirty(uint32_t address, TextCellFn &&text_cell)
-{
-    uint32_t offset = (address >= 0xb0000) ? (address & 0x7fffu) : (address & 0xffffu);
-    if (offset & 0x4000u) {
-        return kDirtyUnmapped;
-    }
+/* ---- ISA trap bodies ---------------------------------------------------- */
 
-    return text_cell(offset >> 1);
+// Architectural writes and physical dirty publication finish before ISA wait
+// is released. Pixel comparisons and screen-coordinate mapping belong to core 0.
+template <typename WriteFn>
+PICOGRAPH_SCANOUT_INLINE void mem_write(uint32_t address,
+                                        uint8_t data,
+                                        WriteFn &&write)
+{
+    (void)write(address, data, false);
 }
 
-// Map a planar graphics VRAM write to the display lines it covers.
-// normalize is the module's address normalization, evaluated only once the
-// cheap precondition checks pass; mode_inactive is the module's check that
-// the current mode is not the planar layout this mapping assumes.
-template <typename Dev, typename NormalizeFn>
-PICOGRAPH_SCANOUT_INLINE int mark_graphics_vram_write_dirty(Dev &dev,
-                                                            DloDirtyDisplay &display,
-                                                            unsigned max_lines,
-                                                            bool mode_inactive,
-                                                            NormalizeFn &&normalize)
+/* ---- physical dirty ranges: display core only --------------------------- */
+
+struct PlanarDirtyLayout {
+    bool valid = false;
+    uint32_t start = 0;
+    uint32_t end = 0;
+    uint32_t row_bytes = 0;
+    unsigned row_height = 0;
+    unsigned visible_lines = 0;
+    unsigned first_line = 0;
+    unsigned max_lines = 0;
+};
+
+// Common physical-row mapping for planar and packed-pixel scanout. Callers
+// establish that scanout is linear and supply its actual physical start, pitch,
+// row repetition and fetch span. Overlapping or wrapping rows use full damage.
+inline PlanarDirtyLayout linear_dirty_layout(const DloDirtyDisplay &display,
+                                             unsigned max_lines, uint32_t start,
+                                             uint64_t row_bytes, unsigned height,
+                                             uint64_t fetched_bytes, uint32_t vram_limit)
+{
+    PlanarDirtyLayout layout;
+    if (!display.frame_valid || display.source_height == 0 || display.vertical_scale == 0 ||
+        display.first_line < 0 || (unsigned)display.first_line >= max_lines ||
+        height == 0 || row_bytes == 0 || row_bytes > UINT32_MAX || fetched_bytes == 0 ||
+        fetched_bytes > row_bytes || start >= vram_limit) {
+        return layout;
+    }
+    unsigned lines = display.source_height / display.vertical_scale;
+    uint64_t rows = ((uint64_t)lines + height - 1u) / height;
+    uint64_t span = rows * row_bytes;
+    if (!lines || span > vram_limit - start) {
+        return layout;
+    }
+    layout.valid = true;
+    layout.start = start;
+    layout.end = start + (uint32_t)span;
+    layout.row_bytes = (uint32_t)row_bytes;
+    layout.row_height = height;
+    layout.visible_lines = lines;
+    layout.first_line = (unsigned)display.first_line;
+    layout.max_lines = max_lines;
+    return layout;
+}
+
+// Prepare once per consumed batch, never per ISA write. Text, chained and
+// remapped/split layouts conservatively request a full render. Register-driven
+// view invalidations remain independent of physical memory changes.
+template <typename Dev>
+inline PlanarDirtyLayout planar_dirty_layout(const Dev &dev, const DloDirtyDisplay &display,
+                                             unsigned max_lines, bool mode_inactive,
+                                             uint32_t visible_row_bytes = 0)
 {
     if (mode_inactive || dev.chain2_write || (dev.seqregs[1] & 4) ||
         (dev.crtc[0x17] & 0x43) != 0x43 ||
-        !display.frame_valid || display.source_height == 0 ||
-        display.vertical_scale == 0 || dev.hdisp <= 0 || dev.rowoffset <= 0 ||
-        display.first_line < 0 || display.first_line >= (int)max_lines ||
-        dev.split <= dev.dispend) {
+        (dev.crtc[0x14] & 0x40) || (dev.crtc[9] & 0x80) || (dev.crtc[8] & 0x1f) ||
+        dev.hdisp <= 0 || dev.rowoffset <= 0 ||
+        dev.split <= dev.dispend || dev.dispend > 501) {
+        return {};
+    }
+    uint64_t fetched_bytes = visible_row_bytes ? visible_row_bytes :
+        ((uint64_t)(unsigned)dev.hdisp + ((dev.scrollcache & 7) ? 1u : 0u)) * 4u;
+    uint32_t start = (((uint32_t)dev.crtc[0x0c] << 8) | dev.crtc[0x0d]) << 2;
+    return linear_dirty_layout(display, max_lines, start,
+                               (uint64_t)(unsigned)dev.rowoffset * 8u,
+                               (dev.crtc[9] & 31u) + 1u, fetched_bytes, dev.vram_limit);
+}
+
+inline int mark_planar_dirty_range(const PlanarDirtyLayout &layout, DloDirtyDisplay &display,
+                                   uint32_t first, uint32_t end)
+{
+    if (!layout.valid) {
         return kDirtyUnmapped;
     }
-
-    unsigned visible_lines = display.source_height / display.vertical_scale;
-    unsigned scanlines_per_row = (unsigned)(dev.crtc[9] & 31) + 1u;
-    if (visible_lines == 0) {
-        return kDirtyUnmapped;
-    }
-
-    uint32_t base = normalize() & ~3u;
-    uint32_t start_base = (((uint32_t)dev.crtc[0x0c] << 8) | dev.crtc[0x0d]) << 2;
-    uint32_t row_bytes = (uint32_t)dev.rowoffset << 3;
-    uint32_t visible_rows = (visible_lines + scanlines_per_row - 1u) / scanlines_per_row;
-    if (row_bytes == 0 ||
-        start_base >= dev.vram_limit ||
-        visible_rows > (dev.vram_limit - start_base) / row_bytes ||
-        base >= dev.vram_limit) {
-        return kDirtyUnmapped;
-    }
-
-    if (base < start_base) {
+    first = std::max(first, layout.start);
+    end = std::min(end, layout.end);
+    if (first >= end) {
         return kDirtyNoVisibleChange;
     }
-
-    uint32_t relative = base - start_base;
-    uint32_t row = relative / row_bytes;
-    uint32_t row_offset = relative - row * row_bytes;
-    uint32_t visible_groups = (uint32_t)dev.hdisp + ((dev.scrollcache & 7) ? 1u : 0u);
-    if (visible_groups == 0 || row_offset / 4u >= visible_groups) {
+    uint64_t first_offset = (uint64_t)((first - layout.start) / layout.row_bytes) * layout.row_height;
+    uint64_t end_offset = ((uint64_t)((end - 1u - layout.start) / layout.row_bytes) + 1u) * layout.row_height;
+    if (first_offset >= layout.visible_lines) {
         return kDirtyNoVisibleChange;
     }
-
-    unsigned first_line_offset = row * scanlines_per_row;
-    if (first_line_offset >= visible_lines) {
+    uint64_t first_line = (uint64_t)layout.first_line + first_offset;
+    uint64_t end_line = (uint64_t)layout.first_line + std::min<uint64_t>(end_offset, layout.visible_lines);
+    if (first_line >= layout.max_lines) {
         return kDirtyNoVisibleChange;
     }
-
-    unsigned first_line = (unsigned)display.first_line + first_line_offset;
-    unsigned end_offset = std::min<unsigned>(first_line_offset + scanlines_per_row, visible_lines);
-    unsigned end_line = (unsigned)display.first_line + end_offset;
-    if (first_line >= max_lines) {
-        return kDirtyNoVisibleChange;
-    }
-    end_line = std::min<unsigned>(end_line, max_lines);
-    display.mark_line_range_dirty(first_line, end_line);
+    display.mark_line_range_dirty((unsigned)first_line,
+                                 (unsigned)std::min<uint64_t>(end_line, layout.max_lines));
     return kDirtyMapped;
 }
 
-/* ---- ISA trap bodies ---------------------------------------------------- */
-
-// Body of the memory-write trap: apply the write with change tracking, then
-// map it to dirty display lines, falling back to a full-display dirty request
-// when the write cannot be attributed. Runs on core 1 inside a wait-stated
-// ISA cycle; every callable must be RAM-resident.
-template <typename WriteFn, typename TextDirtyFn, typename GfxDirtyFn>
-PICOGRAPH_SCANOUT_INLINE void mem_write(DloDirtyDisplay &display,
-                                        uint32_t address,
-                                        uint8_t data,
-                                        WriteFn &&write,
-                                        TextDirtyFn &&text_dirty,
-                                        GfxDirtyFn &&gfx_dirty)
+template <typename Dirty, typename MapFn>
+inline bool consume_vram_dirty(Dirty &dirty, DloDirtyDisplay &display, MapFn &&map)
 {
-    bool full_dirty_pending = display.full_render_dirty_pending();
-    bool track_changes =
-        !full_dirty_pending &&
-        !display.content_dirty_pending();
-    bool changed = write(address, data, track_changes);
-    if (full_dirty_pending) {
-        return;
-    }
-    if (!track_changes || changed) {
-        int dirty_result = text_dirty(address);
-        if (dirty_result == kDirtyUnmapped) {
-            dirty_result = gfx_dirty(address);
+    bool full = false;
+    bool any = dirty.consume([&](uint32_t first, uint32_t end) {
+        if (!full && map(first, end) == kDirtyUnmapped) {
+            full = true;
         }
-        if (dirty_result != kDirtyUnmapped) {
-            if (dirty_result == kDirtyNoVisibleChange) {
-                return;
-            }
-            display.set_content_dirty();
-            return;
-        }
+    });
+    if (full) {
         display.request_dirty();
     }
+    return any;
+}
+
+template <typename Dirty, typename LayoutFn>
+inline bool consume_planar_vram_dirty(Dirty &dirty, DloDirtyDisplay &display, LayoutFn &&get_layout)
+{
+    PlanarDirtyLayout layout;
+    bool prepared = false;
+    return consume_vram_dirty(dirty, display, [&](uint32_t first, uint32_t end) {
+        if (!prepared) {
+            layout = get_layout();
+            prepared = true;
+        }
+        return mark_planar_dirty_range(layout, display, first, end);
+    });
 }
 
 PICOGRAPH_SCANOUT_INLINE bool rom_read(uint32_t address,
