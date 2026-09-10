@@ -72,9 +72,7 @@ class Simulation:
                               (0x50200000, 0x1000), (0xe0000000, 0x100000),
                               (0x400b0000, 0x1000)):
             self.uc.mem_map(address, size)
-        self.info = self.firmware.initialize(
-            self.uc, mode="chain4" if scenario == "chain4" else "doom",
-            page="front" if scenario == "doom-front" else "back", plane=plane)
+        self.info = self.initialize_firmware(scenario, plane)
         self.scenario = scenario
         self.plane = plane
         self.requested_writes = writes
@@ -102,10 +100,12 @@ class Simulation:
         self.instructions = 0
         self.pcs = Counter()
         self.pending_callbacks = []
-        self.regions = {key: int(self.info[key]) & ~1
-                        for key in ("vga_mem_write", "vga_vram_active")}
-        self.vram = self.info["vram_address"]
-        self.vram_size = self.info["vram_size"]
+        callbacks = self.info.get("trace_callbacks")
+        if callbacks is None:
+            callbacks = {key: self.info[key] for key in ("vga_mem_write", "vga_vram_active")}
+        self.regions = {key: int(value) & ~1 for key, value in callbacks.items()}
+        self.vram = self.info.get("vram_address", 0)
+        self.vram_size = self.info.get("vram_size", 0)
         self.dirty_tracker = self.info.get("vram_dirty")
         program_address = self.firmware.symbol('isa_bus_program_instructions')
         program_size = self.firmware.symbol_size('isa_bus_program_instructions')
@@ -121,6 +121,11 @@ class Simulation:
         self.uc.reg_write(arm.UC_ARM_REG_SP, 0x20080f00)
         self.uc.reg_write(arm.UC_ARM_REG_PC, int(self.info["bus_loop"]) | 1)
         self.uc.reg_write(arm.UC_ARM_REG_XPSR, 0x01000000)
+
+    def initialize_firmware(self, scenario, plane):
+        return self.firmware.initialize(
+            self.uc, mode="chain4" if scenario == "chain4" else "doom",
+            page="front" if scenario == "doom-front" else "back", plane=plane)
 
     def event(self, name, **fields):
         row = {"cycle": self.cycle, "event": name, **fields}

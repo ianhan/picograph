@@ -52,6 +52,23 @@ int main() {
     std::array<uint8_t, 53> copy{};
     psram_read(boundary, copy.data(), copy.size());
     assert(copy == data);
+    // Every source/destination alignment and short tail, including zero
+    // length: wide QMI accesses may not touch either neighboring byte.
+    for (unsigned address_offset = 0; address_offset < 4; ++address_offset)
+        for (unsigned buffer_offset = 0; buffer_offset < 4; ++buffer_offset)
+            for (unsigned length = 0; length < 45; ++length) {
+                unsigned address = 1024u + address_offset;
+                memset(bytes + 1023, 0xa5, 64);
+                psram_write(address, data.data() + buffer_offset, length);
+                assert(memcmp(bytes + address, data.data() + buffer_offset, length) == 0);
+                assert(bytes[address - 1] == 0xa5 && bytes[address + length] == 0xa5);
+                std::array<uint8_t, 53> result;
+                result.fill(0x5a);
+                psram_read(address, result.data() + buffer_offset, length);
+                assert(memcmp(result.data() + buffer_offset, data.data() + buffer_offset, length) == 0);
+                if (buffer_offset) assert(result[buffer_offset - 1] == 0x5a);
+                assert(result[buffer_offset + length] == 0x5a);
+            }
     psram_write8(capacity - 1, 0x9a);
     assert(bytes[capacity - 1] == 0x9a && psram_read8(capacity - 1) == 0x9a);
     psram_read(boundary, nullptr, 1);

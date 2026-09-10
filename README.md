@@ -11,6 +11,7 @@ PicoGraph hosts a USB DisplayLink adapter via TinyUSB and emulates PC graphics a
 - `EGA`: IBM EGA-compatible emulation based on PCem.
 - `HERCULES`: Hercules/MDA text and graphics based on PCem.
 - `MDA`: Strict MDA support.
+- `DTLH201A`: An emulation of the Sony DTL-H201A Graphics Artist board using PSX GPU emulation code from Beetle. Set ABOARD to the default port base (0x1340).
 - `REGISTER_VIEW`: passive VGA/MCGA register, POST, and palette display.
 - `SAMPLE`: minimal example for I/O traps, memory traps, and write-only snoops.
 

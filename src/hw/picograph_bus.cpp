@@ -1,5 +1,6 @@
 #include "picograph/picograph_bus.h"
 #include "framework/perf.h"
+#include "modules/psx/debug.h"
 
 #include <stdio.h>
 
@@ -56,13 +57,25 @@ PIO isa_pio = pio0;
 constexpr uint kIsaBusSm = 0;
 
 const IoTrap *io_table[kIsaIoSlotCount];
+// Trap descriptors normally live in XIP flash. A cache miss while reading
+// add_wait_state can outlast the host's ready sample and lose the following
+// byte of a word I/O. Keep the wait decision in SRAM; descriptor/callback
+// accesses are safe only after the selected cycle has been stretched.
+bool io_wait_table[kIsaIoSlotCount];
 const MemTrap *mem_table[kIsaMemSlotCount];
 const IoSnoop *io_snoop_table[kIsaIoSlotCount];
 const MemSnoop *mem_snoop_table[kIsaMemSlotCount];
 
+#if PICOGRAPH_MODULE_DTLH201A
+// This module registers traps only. Do not reserve 35 KiB for snoops
+// that can never be produced; retain a valid queue for the shared code.
+constexpr uint32_t kIoSnoopQueueSize = 1;
+constexpr uint32_t kMemSnoopQueueSize = 1;
+#else
 constexpr uint32_t kIoSnoopQueueSize = 4096;
-constexpr uint32_t kIoSnoopQueueMask = kIoSnoopQueueSize - 1u;
 constexpr uint32_t kMemSnoopQueueSize = 256;
+#endif
+constexpr uint32_t kIoSnoopQueueMask = kIoSnoopQueueSize - 1u;
 constexpr uint32_t kMemSnoopQueueMask = kMemSnoopQueueSize - 1u;
 
 struct IoSnoopEvent {
@@ -113,8 +126,16 @@ uint32_t PICOGRAPH_BUS_HOT read_cycle_type() {
 }
 
 uint16_t PICOGRAPH_BUS_HOT decode_io_port(uint32_t pio_value) {
-#if PICOGRAPH_MUX_V2
+#if PICOGRAPH_MUX_V2 && PICOGRAPH_MODULE_DTLH201A
+    // PIO captured A19:A0. Undo all four inverted mux inputs (A11:A8)
+    // and retain the full ISA I/O port for exact PSX address qualification.
+    return static_cast<uint16_t>((pio_value ^ 0x0f00u) & 0xffffu);
+#elif PICOGRAPH_MUX_V2
     return static_cast<uint16_t>((pio_value ^ 0x0300u) & kIsaIoLast);
+#elif PICOGRAPH_MODULE_DTLH201A
+    // Preserve the source PSX module's full-port alias filtering on V1 mux
+    // boards. The trap table still indexes the legacy ten address bits.
+    return static_cast<uint16_t>((pio_value >> 12) & 0xffffu);
 #else
     return static_cast<uint16_t>((pio_value >> 12) & kIsaIoLast);
 #endif
@@ -122,7 +143,9 @@ uint16_t PICOGRAPH_BUS_HOT decode_io_port(uint32_t pio_value) {
 
 uint32_t PICOGRAPH_BUS_HOT decode_io_slot(uint32_t pio_value) {
 #if PICOGRAPH_MUX_V2
-    return decode_io_port(pio_value) / kIsaIoSlotSize;
+    // The small table selects a candidate; the PSX callback checks the
+    // full port before answering a read or touching byte-assembly state.
+    return (decode_io_port(pio_value) & kIsaIoLast) / kIsaIoSlotSize;
 #else
     return (pio_value << 9) >> 24;
 #endif
@@ -261,6 +284,9 @@ void picograph_bus_init() {
     for (const IoTrap *&trap : io_table) {
         trap = nullptr;
     }
+    for (bool &wait : io_wait_table) {
+        wait = false;
+    }
     for (const MemTrap *&trap : mem_table) {
         trap = nullptr;
     }
@@ -368,6 +394,7 @@ TrapResult register_io_trap(const IoTrap &trap) {
     }
 
     for (uint16_t slot = first; slot <= last; ++slot) {
+        io_wait_table[slot] = trap.add_wait_state;
         io_table[slot] = &trap;
     }
 
@@ -501,6 +528,14 @@ const char *trap_result_name(TrapResult result) {
         uint32_t raw_address = pio_sm_get_blocking(isa_pio, kIsaBusSm);
 
         if (read_cycle_type() == 0) {
+#if PICOGRAPH_PSX_DEBUG
+            if (cycle == kCycleIoRead || cycle == kCycleIoWrite) {
+                PSX_DBG_INC(io_aborted);
+                if ((decode_io_port(raw_address) & 0x3f0u) == 0x340u) {
+                    PSX_DBG_INC(psx_io_aborted);
+                }
+            }
+#endif
             // The cycle ended before the address handshake completed, so the
             // captured address (and any data) may be garbage from the muxes
             // collapsing mid-capture. Drop it: losing the cycle corrupts at
@@ -532,7 +567,13 @@ const char *trap_result_name(TrapResult result) {
                 continue;
             }
 
-            put_wait(trap->add_wait_state);
+            put_wait(io_wait_table[slot]);
+#if PICOGRAPH_PSX_DEBUG
+            // Instrument only after asserting IOCHRDY. Extra work before
+            // this point could itself make us miss a fast host's wait sample.
+            PSX_DBG_INC(io_cycles);
+            PSX_DBG_SET(last_raw_address, raw_address);
+#endif
             if (cycle == kCycleIoWrite) {
                 uint8_t data = read_data_bus();
                 if (trap->write) {

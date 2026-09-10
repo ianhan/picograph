@@ -8,6 +8,7 @@ const Module &ega_module();
 const Module &vga_module();
 const Module &cl5429_module();
 const Module &mda_module();
+const Module &dtlh201a_module();
 const Module &sample_module();
 
 const Module &active_module() {
@@ -23,6 +24,8 @@ const Module &active_module() {
     return cl5429_module();
 #elif PICOGRAPH_MODULE_MDA
     return mda_module();
+#elif PICOGRAPH_MODULE_DTLH201A
+    return dtlh201a_module();
 #elif PICOGRAPH_MODULE_SAMPLE
     return sample_module();
 #else

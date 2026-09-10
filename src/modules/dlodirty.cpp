@@ -962,7 +962,24 @@ void DloDirtyDisplay::clear_draw_page_if_needed(RenderContext *ctx, GCCOLOR clea
     }
 }
 
-void DloDirtyDisplay::queue_frame(RenderContext *ctx)
+void DloDirtyDisplay::discard_frame(RenderContext *ctx)
+{
+    end_access(ctx);
+    if (draw_page < kPageCount) {
+        invalidate_page_hashes(draw_page);
+        page_content_valid[draw_page] = false;
+    }
+    if (pending_page == draw_page) {
+        pending_page = kInvalidPage;
+        present_pending_flag = false;
+    }
+    usb_pending = false;
+    if (ctx) ctx->emitted = false;
+    render_full_frame_from_start = false;
+    request_dirty();
+}
+
+void DloDirtyDisplay::queue_frame(RenderContext *ctx, bool present_cached_page)
 {
     unsigned next_draw_page;
     unsigned queued_page;
@@ -971,7 +988,7 @@ void DloDirtyDisplay::queue_frame(RenderContext *ctx)
         return;
     }
     end_access(ctx);
-    if (!usb_pending) {
+    if (!usb_pending && !(present_cached_page && pages_ready && page_flipping_enabled())) {
         ctx->emitted = false;
         return;
     }

@@ -46,6 +46,14 @@ if(NOT PICOGRAPH_LOGGING)
     set(LOG "0" CACHE STRING "TinyUSB debug log level: 0 off, 1 error, 2 warning, 3 info" FORCE)
 endif()
 option(PICOGRAPH_PROFILE "Build VGA performance counters readable over SWD" OFF)
+option(PICOGRAPH_PSX_DEBUG "Build PSX command traces and live SWD diagnostics" OFF)
+option(PICOGRAPH_PSX_BENCHMARK "Run the PSX GPU/VRAM benchmark once at startup" OFF)
+if(PICOGRAPH_PSX_BENCHMARK AND NOT PICOGRAPH_MODULE STREQUAL "DTLH201A")
+    message(FATAL_ERROR "PICOGRAPH_PSX_BENCHMARK requires the DTLH201A module")
+endif()
+if(PICOGRAPH_PSX_DEBUG AND NOT PICOGRAPH_MODULE STREQUAL "DTLH201A")
+    message(FATAL_ERROR "PICOGRAPH_PSX_DEBUG requires the DTLH201A module")
+endif()
 option(PICOGRAPH_PROFILE_DROP_USB "Diagnostic only: encode but discard DisplayLink bulk output" OFF)
 option(PICOGRAPH_PROFILE_SKIP_PIXELS "Diagnostic only: also skip pixel rendering" OFF)
 if(PICOGRAPH_PROFILE AND (NOT PICOGRAPH_MODULE STREQUAL "VGA" OR NOT PICOGRAPH_BOARD STREQUAL "PICOMEM2"))
@@ -60,10 +68,18 @@ endif()
 set(PICOGRAPH_DISPLAYLINK_WIDTH_DEFAULT "720")
 set(PICOGRAPH_DISPLAYLINK_HEIGHT_DEFAULT "400")
 set(PICOGRAPH_DISPLAYLINK_REFRESH_DEFAULT "70")
-if(PICOGRAPH_MODULE STREQUAL "EGA" OR PICOGRAPH_MODULE STREQUAL "VGA" OR PICOGRAPH_MODULE STREQUAL "CL5429")
+if(PICOGRAPH_MODULE STREQUAL "EGA" OR PICOGRAPH_MODULE STREQUAL "VGA" OR PICOGRAPH_MODULE STREQUAL "CL5429" OR PICOGRAPH_MODULE STREQUAL "DTLH201A")
     set(PICOGRAPH_DISPLAYLINK_WIDTH_DEFAULT "640")
     set(PICOGRAPH_DISPLAYLINK_HEIGHT_DEFAULT "480")
     set(PICOGRAPH_DISPLAYLINK_REFRESH_DEFAULT "60")
+endif()
+set(PICOGRAPH_DISPLAYLINK_SCALE_TO_FIT_DEFAULT "FIT")
+set(PICOGRAPH_DISPLAYLINK_DYNAMIC_MODE_DEFAULT ON)
+if(PICOGRAPH_MODULE STREQUAL "DTLH201A")
+    # PSX display widths (256/320/368/512) stretch to the full raster on a
+    # real monitor; none of them are PC modes worth switching the panel to.
+    set(PICOGRAPH_DISPLAYLINK_SCALE_TO_FIT_DEFAULT "FILL")
+    set(PICOGRAPH_DISPLAYLINK_DYNAMIC_MODE_DEFAULT OFF)
 endif()
 set(PICOGRAPH_DISPLAYLINK_WIDTH "${PICOGRAPH_DISPLAYLINK_WIDTH_DEFAULT}" CACHE STRING "DisplayLink output mode width")
 set(PICOGRAPH_DISPLAYLINK_HEIGHT "${PICOGRAPH_DISPLAYLINK_HEIGHT_DEFAULT}" CACHE STRING "DisplayLink output mode height")
@@ -71,8 +87,8 @@ set(PICOGRAPH_DISPLAYLINK_REFRESH "${PICOGRAPH_DISPLAYLINK_REFRESH_DEFAULT}" CAC
 set(PICOGRAPH_DISPLAYLINK_COMMAND_BUFFER_SIZE "65472" CACHE STRING "DisplayLink USB command buffer size")
 set(PICOGRAPH_DISPLAYLINK_16BPP ON CACHE BOOL "Run the DisplayLink device in 16bpp scanout mode (skips the 8bpp fine-detail plane)")
 set(PICOGRAPH_DISPLAYLINK_RLX ON CACHE BOOL "Use the af 6b mixed raw/run-length encoding for DisplayLink pixel uploads")
-set(PICOGRAPH_DISPLAYLINK_SCALE_TO_FIT "FIT" CACHE STRING "Scale guest content to the output mode: OFF (center at 1:1), FIT (native width, fill height, crop oversize), FILL (stretch)")
-set(PICOGRAPH_DISPLAYLINK_DYNAMIC_MODE ON CACHE BOOL "Switch the DisplayLink mode to fit the guest's stable geometry (720x400 text, SVGA modes, ...)")
+set(PICOGRAPH_DISPLAYLINK_SCALE_TO_FIT "${PICOGRAPH_DISPLAYLINK_SCALE_TO_FIT_DEFAULT}" CACHE STRING "Scale guest content to the output mode: OFF (center at 1:1), FIT (native width, fill height, crop oversize), FILL (stretch)")
+set(PICOGRAPH_DISPLAYLINK_DYNAMIC_MODE "${PICOGRAPH_DISPLAYLINK_DYNAMIC_MODE_DEFAULT}" CACHE BOOL "Switch the DisplayLink mode to fit the guest's stable geometry (720x400 text, SVGA modes, ...)")
 set(PICOGRAPH_DISPLAYLINK_DEVICE_MB "2" CACHE STRING "DisplayLink adapter memory in MB; bounds how many flip pages fit per mode (DL-115/120: 2, DL-1x5/160: 16)")
 set(PICOGRAPH_REALTIME_STATUS ON CACHE BOOL "Extrapolate the video status register from the wall clock when the scanline engine lags, so host retrace loops never see frozen timing")
 set(PICOGRAPH_MONOCHROME_DISPLAY_COLOR "GREEN" CACHE STRING "Monochrome display color: WHITE, GREEN, AMBER")
@@ -83,6 +99,9 @@ set(PICOGRAPH_SAMPLE_MEM_BASE "0xd0000" CACHE STRING "Base memory address for th
 set(PICOGRAPH_SAMPLE_MEM_SNOOP_BASE "0xb8000" CACHE STRING "Base memory address for the sample module write snoop")
 set(PICOGRAPH_CL5429_MEMORY_KB "4096" CACHE STRING "CL5429 VRAM in KB (power of two; >256 requires PICOGRAPH_ENABLE_PSRAM)")
 set(PICOGRAPH_CL5429_INTERNAL_KB "256" CACHE STRING "CL5429 VRAM kept in internal SRAM; lower to test the PSRAM tier")
+set(PICOGRAPH_DTLH201A_CACHE_KB "176" CACHE STRING "DTL-H201A PSX tiled VRAM cache in SRAM, KB (16..256)")
+set(PICOGRAPH_DTLH201A_PAL OFF CACHE BOOL "DTL-H201A: PAL GPU clock and timing (default NTSC)")
+set(PICOGRAPH_DTLH201A_IRQ_GPIO "-1" CACHE STRING "DTL-H201A: GPIO driving the legacy vsync IRQ line, -1 = not wired")
 set(PICOGRAPH_PSRAM_PIO "1" CACHE STRING "PIO block used by rp2040-psram")
 set(PICOGRAPH_PSRAM_SM "-1" CACHE STRING "PIO state machine for rp2040-psram, or -1 to claim one")
 set(PICOGRAPH_PSRAM_TARGET_MHZ "220" CACHE STRING "Target PSRAM PIO clock in MHz, matching ISA-PicoMEM's DMA path")
@@ -105,7 +124,7 @@ project(picograph
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type")
-set_property(CACHE PICOGRAPH_MODULE PROPERTY STRINGS REGISTER_VIEW HERCULES EGA VGA CL5429 MDA SAMPLE)
+set_property(CACHE PICOGRAPH_MODULE PROPERTY STRINGS REGISTER_VIEW HERCULES EGA VGA CL5429 MDA DTLH201A SAMPLE)
 set_property(CACHE PICOGRAPH_MONOCHROME_DISPLAY_COLOR PROPERTY STRINGS WHITE GREEN AMBER)
 set_property(CACHE PICOGRAPH_EGA_MEMORY_KB PROPERTY STRINGS 64 128 256)
 set_property(CACHE PICOGRAPH_EGA_MONITOR_TYPE PROPERTY STRINGS COLOR_40 COLOR_80 COLOR_ECD MONO)
@@ -173,6 +192,15 @@ elseif(PICOGRAPH_MODULE STREQUAL "CL5429")
 elseif(PICOGRAPH_MODULE STREQUAL "MDA")
     set(PICOGRAPH_MODULE_SOURCE src/modules/mda_device.cpp)
     list(APPEND PICOGRAPH_MODULE_SUPPORT_SOURCE src/modules/dlodirty.cpp)
+elseif(PICOGRAPH_MODULE STREQUAL "DTLH201A")
+    set(PICOGRAPH_MODULE_SOURCE src/modules/dtlh201a_device.cpp)
+    list(APPEND PICOGRAPH_MODULE_SUPPORT_SOURCE
+        src/modules/dlodirty.cpp
+        src/modules/psx/psx_vram_tier.cpp
+        src/modules/psx/beetle_shim/beetle_env.c
+        lib/beetle-psx-gpu/mednafen/psx/gpu.c
+        lib/beetle-psx-gpu/mednafen/psx/gpu_polygon_sub.c
+    )
 elseif(PICOGRAPH_MODULE STREQUAL "SAMPLE")
     set(PICOGRAPH_MODULE_SOURCE src/modules/sample_device.cpp)
 else()
@@ -200,6 +228,29 @@ target_include_directories(picograph PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/include
     ${CMAKE_CURRENT_LIST_DIR}/src
 )
+
+if(PICOGRAPH_MODULE STREQUAL "DTLH201A")
+    target_include_directories(picograph PRIVATE
+        ${CMAKE_CURRENT_LIST_DIR}/src/modules/psx/beetle_shim
+        ${CMAKE_CURRENT_LIST_DIR}/lib/beetle-psx-gpu
+        ${CMAKE_CURRENT_LIST_DIR}/lib/beetle-psx-gpu/rhi
+        ${CMAKE_CURRENT_LIST_DIR}/lib/beetle-psx-gpu/pgxp
+        ${CMAKE_CURRENT_LIST_DIR}/lib/beetle-psx-gpu/mednafen
+        ${CMAKE_CURRENT_LIST_DIR}/lib/beetle-psx-gpu/mednafen/psx
+        ${CMAKE_CURRENT_LIST_DIR}/lib/beetle-psx-gpu/libretro-common/include
+    )
+    # The vendored GPU translation units get the PSRAM VRAM accessors
+    # force-included (gpu_common.h's #ifndef-guarded defaults step aside)
+    # and -Os: the ~900 rasterizer specializations are flash-resident and
+    # size-bound, not the ISA hot path.
+    set_source_files_properties(
+        lib/beetle-psx-gpu/mednafen/psx/gpu.c
+        lib/beetle-psx-gpu/mednafen/psx/gpu_polygon_sub.c
+        PROPERTIES
+        COMPILE_OPTIONS "-Os;-include;${CMAKE_CURRENT_LIST_DIR}/src/modules/psx/picograph_vram.h"
+        COMPILE_DEFINITIONS "PICOGRAPH_EXTERNAL_VRAM"
+    )
+endif()
 
 target_compile_definitions(picograph PRIVATE
     PICOGRAPH_VERSION="${PROJECT_VERSION}"
@@ -373,6 +424,24 @@ elseif(PICOGRAPH_MODULE STREQUAL "MDA")
         PICOGRAPH_MODULE_MDA=1
         PICOGRAPH_MONOCHROME_DISPLAY_COLOR=${PICOGRAPH_MONOCHROME_DISPLAY_COLOR_VALUE}
     )
+elseif(PICOGRAPH_MODULE STREQUAL "DTLH201A")
+    if(NOT PICOGRAPH_ENABLE_PSRAM)
+        message(FATAL_ERROR "PICOGRAPH_MODULE=DTLH201A requires PICOGRAPH_ENABLE_PSRAM (1MB PSX VRAM)")
+    endif()
+    if(NOT PICOGRAPH_ENABLE_DISPLAYLINK)
+        message(FATAL_ERROR "PICOGRAPH_MODULE=DTLH201A requires PICOGRAPH_ENABLE_DISPLAYLINK")
+    endif()
+    target_compile_definitions(picograph PRIVATE
+        PICOGRAPH_MODULE_DTLH201A=1
+        PICOGRAPH_PSX_DEBUG=$<BOOL:${PICOGRAPH_PSX_DEBUG}>
+        PICOGRAPH_PSX_BENCHMARK=$<BOOL:${PICOGRAPH_PSX_BENCHMARK}>
+        PICOGRAPH_DTLH201A_CACHE_KB=${PICOGRAPH_DTLH201A_CACHE_KB}
+        PICOGRAPH_DTLH201A_PAL=$<BOOL:${PICOGRAPH_DTLH201A_PAL}>
+        PICOGRAPH_DTLH201A_IRQ_GPIO=${PICOGRAPH_DTLH201A_IRQ_GPIO}
+    )
+    if(PICOGRAPH_PSX_BENCHMARK)
+        target_sources(picograph PRIVATE tests/psx_target_benchmark.cpp)
+    endif()
 elseif(PICOGRAPH_MODULE STREQUAL "SAMPLE")
     target_compile_definitions(picograph PRIVATE PICOGRAPH_MODULE_SAMPLE=1)
 endif()

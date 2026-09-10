@@ -53,7 +53,10 @@ public:
     bool valid_clone_source_available() const;
     void ensure_draw_page_ready_for_partial(RenderContext *ctx);
     void clear_draw_page_if_needed(RenderContext *ctx, GCCOLOR clear_color);
-    void queue_frame(RenderContext *ctx);
+    // A complete capture can match a cached hidden page byte-for-byte and
+    // still need a base switch. Its caller explicitly requests that present.
+    void queue_frame(RenderContext *ctx, bool present_cached_page = false);
+    void discard_frame(RenderContext *ctx);
     void present_pending(PGC pGC);
 
     void begin_access(RenderContext *ctx);

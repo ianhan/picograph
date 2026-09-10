@@ -1,6 +1,7 @@
 #include "picograph/psram.h"
 
 #include <stdio.h>
+#include <string.h>
 
 #include "hardware/sync.h"
 #include "pico/platform.h"
@@ -85,9 +86,15 @@ void __time_critical_func(psram_read)(uint32_t address, uint8_t *data, size_t le
     while (length != 0) {
         size_t chunk = (length < kChunkBytes) ? length : kChunkBytes;
         uint32_t irq_state = spin_lock_blocking(psram_lock);
-        for (size_t i = 0; i < chunk; ++i) {
+        size_t i = 0;
+        for (; i < chunk && ((address + i) & 3u); ++i) {
             data[i] = psram[address + i];
         }
+        for (; i + 4u <= chunk; i += 4u) {
+            uint32_t word = *reinterpret_cast<volatile uint32_t *>(psram + address + i);
+            memcpy(data + i, &word, sizeof(word));
+        }
+        for (; i < chunk; ++i) data[i] = psram[address + i];
         spin_unlock(psram_lock, irq_state);
         address += chunk;
         data += chunk;
@@ -102,9 +109,19 @@ void __time_critical_func(psram_write)(uint32_t address, const uint8_t *data, si
     while (length != 0) {
         size_t chunk = (length < kChunkBytes) ? length : kChunkBytes;
         uint32_t irq_state = spin_lock_blocking(psram_lock);
-        for (size_t i = 0; i < chunk; ++i) {
+        size_t i = 0;
+        for (; i < chunk && ((address + i) & 3u); ++i) {
             psram[address + i] = data[i];
         }
+        // A byte store is a QMI transaction too. Use the native bus width
+        // for the aligned body, retaining byte-accurate edges and the
+        // existing 16-byte interrupt/lock bound for all callers.
+        for (; i + 4u <= chunk; i += 4u) {
+            uint32_t word;
+            memcpy(&word, data + i, sizeof(word));
+            *reinterpret_cast<volatile uint32_t *>(psram + address + i) = word;
+        }
+        for (; i < chunk; ++i) psram[address + i] = data[i];
         spin_unlock(psram_lock, irq_state);
         address += chunk;
         data += chunk;
