@@ -45,6 +45,18 @@ option(PICOGRAPH_LOGGING "Enable firmware console logging" ON)
 if(NOT PICOGRAPH_LOGGING)
     set(LOG "0" CACHE STRING "TinyUSB debug log level: 0 off, 1 error, 2 warning, 3 info" FORCE)
 endif()
+option(PICOGRAPH_PROFILE "Build VGA performance counters readable over SWD" OFF)
+option(PICOGRAPH_PROFILE_DROP_USB "Diagnostic only: encode but discard DisplayLink bulk output" OFF)
+option(PICOGRAPH_PROFILE_SKIP_PIXELS "Diagnostic only: also skip pixel rendering" OFF)
+if(PICOGRAPH_PROFILE AND (NOT PICOGRAPH_MODULE STREQUAL "VGA" OR NOT PICOGRAPH_BOARD STREQUAL "PICOMEM2"))
+    message(FATAL_ERROR "The performance harness currently supports PICOMEM2 with the VGA module")
+endif()
+if((PICOGRAPH_PROFILE_DROP_USB OR PICOGRAPH_PROFILE_SKIP_PIXELS) AND NOT PICOGRAPH_PROFILE)
+    message(FATAL_ERROR "Diagnostic bypasses require PICOGRAPH_PROFILE=ON")
+endif()
+if(PICOGRAPH_PROFILE_SKIP_PIXELS AND NOT PICOGRAPH_PROFILE_DROP_USB)
+    message(FATAL_ERROR "Skipping pixels requires the diagnostic USB sink")
+endif()
 set(PICOGRAPH_DISPLAYLINK_WIDTH_DEFAULT "720")
 set(PICOGRAPH_DISPLAYLINK_HEIGHT_DEFAULT "400")
 set(PICOGRAPH_DISPLAYLINK_REFRESH_DEFAULT "70")
@@ -175,6 +187,15 @@ add_executable(picograph
     ${PICOGRAPH_MODULE_SUPPORT_SOURCE}
 )
 
+if(PICOGRAPH_PROFILE)
+    target_sources(picograph PRIVATE src/framework/perf.cpp)
+    target_link_options(picograph PRIVATE
+        "LINKER:--wrap=usbh_edpt_busy"
+        "LINKER:--wrap=tuh_edpt_xfer"
+        "LINKER:--wrap=dlo_grfx_copy_rgbx8888_line"
+    )
+endif()
+
 target_include_directories(picograph PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/include
     ${CMAKE_CURRENT_LIST_DIR}/src
@@ -183,6 +204,9 @@ target_include_directories(picograph PRIVATE
 target_compile_definitions(picograph PRIVATE
     PICOGRAPH_VERSION="${PROJECT_VERSION}"
     PICOGRAPH_LOGGING=$<BOOL:${PICOGRAPH_LOGGING}>
+    PICOGRAPH_PROFILE=$<BOOL:${PICOGRAPH_PROFILE}>
+    PICOGRAPH_PROFILE_DROP_USB=$<BOOL:${PICOGRAPH_PROFILE_DROP_USB}>
+    PICOGRAPH_PROFILE_SKIP_PIXELS=$<BOOL:${PICOGRAPH_PROFILE_SKIP_PIXELS}>
     PICOGRAPH_SYS_CLK_KHZ=${PICOGRAPH_SYS_CLK_KHZ}
     PICOGRAPH_REALTIME_STATUS=$<BOOL:${PICOGRAPH_REALTIME_STATUS}>
     PICOGRAPH_SAMPLE_IO_BASE=${PICOGRAPH_SAMPLE_IO_BASE}

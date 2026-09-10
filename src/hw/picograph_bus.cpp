@@ -1,4 +1,5 @@
 #include "picograph/picograph_bus.h"
+#include "framework/perf.h"
 
 #include <stdio.h>
 
@@ -450,6 +451,7 @@ const char *trap_result_name(TrapResult result) {
 }
 
 [[noreturn]] void PICOGRAPH_BUS_HOT picograph_bus_loop() {
+    perf::init_core();
     for (;;) {
         uint32_t cycle;
 #if PICOGRAPH_BOARD_PICOMEM2

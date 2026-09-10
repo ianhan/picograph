@@ -7,6 +7,7 @@
 
 #include "picograph/module.h"
 #include "picograph/picograph_bus.h"
+#include "framework/perf.h"
 
 #if PICOGRAPH_BOARD_PICOMEM2
 #include "hw/picomem2.h"
@@ -39,6 +40,7 @@ int main() {
     picograph::picomem2_init_gpio();
 #endif
     configure_clock();
+    picograph::perf::init_core();
     stdio_init_all();
 
     const picograph::Module &module = picograph::active_module();

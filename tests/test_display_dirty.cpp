@@ -11,6 +11,7 @@
 #include "framework/vram_dirty.h"
 
 #define __time_critical_func(name) name
+#define PG_PERF_ADD(...) ((void)0)
 
 extern "C" long GCWidth(GC *) { return 640; }
 extern "C" long GCHeight(GC *) { return 480; }

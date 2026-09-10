@@ -1,0 +1,50 @@
+; Passive raw GPIO28..34 recorder. PIO1 GPIOBASE16, IN_BASE12, JMP_PIN17.
+; OUT shifts right into scratch registers only. No pin/IRQ/DMA writes.
+.program isa_bus_probe
+.origin 0
+
+; Arm only from one atomic pin snapshot containing AS=1, MEMW=0, WAIT=0.
+public arm:
+    mov osr, pins
+    out null, 1
+    out x, 1
+    jmp !x check_as
+    jmp arm
+check_as:
+    out null, 3
+    out x, 1
+    jmp !x arm
+    out x, 1
+    jmp !x armed
+    jmp arm
+armed:
+    wait 1 gpio 13
+    jmp pin confirm
+    jmp arm
+confirm:
+    mov osr, pins
+    out null, 1
+    out x, 1
+    jmp !x arm
+    out null, 3
+    out x, 1
+    jmp !x arm
+; Y=0/256/512/768 staggers the four SMs by exactly32 sample intervals.
+public stagger:
+    jmp y-- stagger
+.wrap_target
+public sample:
+    in pins, 7 [7]
+.wrap
+
+; Executed through SM_INSTR while disabled to initialize Y without a TX FIFO.
+public init_y:
+    set y, 0
+public load_y:
+    mov isr, y
+public shift_y:
+    in null, 5
+public save_y:
+    mov y, isr
+public clear_isr:
+    mov isr, null

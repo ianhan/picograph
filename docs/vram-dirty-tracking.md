@@ -79,6 +79,22 @@ scanout and register/blitter functions; display lifecycle tests check repeated
 small updates, writes racing draw acknowledgement, and page cloning. The tracker failure test checks ownership
 of damage after transfer to persistent page state, not actual USB error recovery.
 
+Compiled ISA checks use the simulator environment and matching baseline/candidate
+VGA ELFs, with generated PIO headers retained in their build directories:
+
+```sh
+python3 -m venv ../.venv-isa-sim
+../.venv-isa-sim/bin/pip install -r tools/isa_sim/requirements.txt
+ISA_SIM_BASELINE_ELF=build/doom-profile/picograph.elf \
+ISA_SIM_CANDIDATE_ELF=build/doom-shared-dirty/picograph.elf \
+  ../.venv-isa-sim/bin/python -B tests/test_compiled_isa_sim.py
+```
+
+Those checks execute compiled ARM and production PIO instructions, verify VRAM
+results and dirty publication before wait release, and reject missing publication
+or premature host release. They do not execute Doom or the display consumer.
+Simulator timing estimates are not hardware measurements.
+
 An existing limitation remains: GC fill/copy/flush errors do not propagate
 failure to dirty-state acknowledgement. These tests do not establish
 end-to-end retry correctness after a USB submission failure.

@@ -1,6 +1,7 @@
 #include "picograph/module.h"
 
 #include "framework/scanout_shared.h"
+#include "framework/perf.h"
 #include "modules/dlodirty.h"
 #include "pcem_vga_bios_rom.h"
 
@@ -623,6 +624,7 @@ void draw_current_line(RenderContext *ctx, Vga *e)
         display.ensure_draw_page_ready_for_partial(ctx);
     }
     if (should_skip_current_line_render(e)) {
+        PG_PERF_ADD(early_skipped_lines);
         advance_current_line_without_render(e);
         return;
     }
@@ -631,17 +633,28 @@ void draw_current_line(RenderContext *ctx, Vga *e)
     }
 
     uint32_t rendered_version = display_line_dirty_version((unsigned)e->displine);
+#if PICOGRAPH_PROFILE
+    uint32_t decode_start = perf::cycles();
+#endif
     if (e->scrblank || !e->attr_palette_enable) {
         std::fill(line_buffer, line_buffer + width, makecol(0, 0, 0));
     } else if (!(e->gdcreg[6] & 1) && !(e->attrregs[0x10] & 1)) {
+        PG_PERF_ADD(decode_text_lines);
         vga_draw_text(e);
     } else if ((e->gdcreg[5] & 0x60) == 0x20) {
         vga_draw_2bpp(e, width);
     } else if (e->gdcreg[5] & 0x40) {
+        PG_PERF_ADD(decode_8bpp_lines);
         vga_draw_8bpp(e, width);
     } else {
+        PG_PERF_ADD(decode_4bpp_lines);
         vga_draw_4bpp(e, width);
     }
+#if PICOGRAPH_PROFILE
+    perf::add(perf::decode_cycles, perf::cycles() - decode_start);
+#endif
+    PG_PERF_ADD(decode_lines);
+    PG_PERF_ADD(decode_pixels, width);
 
     if (!ctx || !ctx->pGC || !display.frame_valid ||
         e->displine < display.first_line) {
@@ -674,6 +687,7 @@ void publish_frame(Vga *e)
                           canvas_h);
 
     e->frames++;
+    PG_PERF_ADD(engine_frames);
     e->video_res_x = xsize;
     e->video_res_y = ysize + 1;
     if (!(e->gdcreg[6] & 1) && !(e->attrregs[0x10] & 1)) {
@@ -706,6 +720,18 @@ void publish_frame(Vga *e)
     }
 }
 
+#if PICOGRAPH_PROFILE
+void profile_mode(const Vga &e)
+{
+    perf::picograph_perf.width = current_line_width(&e);
+    perf::picograph_perf.height = display.source_height;
+    perf::picograph_perf.bpp = e.video_bpp;
+    perf::picograph_perf.gdc5 = e.gdcreg[5];
+    perf::picograph_perf.gdc6 = e.gdcreg[6];
+    perf::picograph_perf.seq1 = e.seqregs[1];
+    perf::picograph_perf.crtc17 = e.crtc[0x17];
+}
+#endif
 
 uint32_t vga_poll(Vga *e, RenderContext *ctx)
 {
@@ -788,6 +814,9 @@ uint32_t vga_poll(Vga *e, RenderContext *ctx)
         }
         display.queue_frame(ctx);
         publish_frame(e);
+#if PICOGRAPH_PROFILE
+        profile_mode(*e);
+#endif
         e->firstline = 2000;
         e->lastline = 0;
         e->maback = e->ma = (e->crtc[0xc] << 8) | e->crtc[0xd];
@@ -1363,17 +1392,20 @@ uint8_t __time_critical_func(vga_in)(uint16_t addr)
 
 bool __time_critical_func(vga_io_read)(uint16_t port, uint8_t *data)
 {
+    PG_PERF_ISA(0);
     *data = vga_in(port);
     return true;
 }
 
 void __time_critical_func(vga_io_write)(uint16_t port, uint8_t data)
 {
+    PG_PERF_ISA(1);
     vga_out(port, data);
 }
 
 bool __time_critical_func(vga_mem_read)(uint32_t address, uint8_t *data)
 {
+    PG_PERF_ISA(2);
     if (!vga_vram_active(address)) {
         return false;
     }
@@ -1383,6 +1415,7 @@ bool __time_critical_func(vga_mem_read)(uint32_t address, uint8_t *data)
 
 void __time_critical_func(vga_mem_write)(uint32_t address, uint8_t data)
 {
+    PG_PERF_ISA(3);
     if (!vga_vram_active(address)) {
         return;
     }

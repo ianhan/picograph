@@ -1,0 +1,42 @@
+; Passive PICOMEM2 IOCHRDY-request measurement, loaded by capture_isa_wait.py.
+; PIO1 GPIOBASE=16 makes GPIO 18 here physical GPIO34 (high requests wait).
+; No output, pin-direction, side-set, IRQ, DMA or CPU interaction instructions.
+.program isa_wait_probe
+.origin 0
+
+public width_start:
+    wait 0 gpio 18
+    wait 1 gpio 18
+    mov x, ~null
+width_test:
+    jmp pin width_high
+    mov isr, ~x
+    push noblock
+    jmp width_start
+public width_high:
+    jmp x-- width_test
+
+; Both paths take two clocks: X counts high observations every two clocks.
+public duty_start:
+    jmp pin duty_high
+    jmp duty_start
+public duty_high:
+    jmp x-- duty_start
+
+public edges_start:
+    wait 0 gpio 18
+    wait 1 gpio 18
+public edges_end:
+    jmp x-- edges_start
+
+; All four SMs start/stop together. X counts their actual enabled clocks.
+public clock_start:
+    jmp x-- clock_start
+
+; Only executed through SM_INSTR while disabled, to initialize/read X.
+public init_x:
+    mov x, ~null
+public read_x:
+    mov isr, ~x
+public push_x:
+    push noblock

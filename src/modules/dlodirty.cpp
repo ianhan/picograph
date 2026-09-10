@@ -1,4 +1,5 @@
 #include "modules/dlodirty.h"
+#include "framework/perf.h"
 
 // From gcdlo; gc.h has no include guard, so declare directly rather than
 // pulling in gcdlo.h after dlodirty.h has already included gc.h.
@@ -310,6 +311,8 @@ void DloDirtyDisplay::upscale_line_in_place(unsigned src_width, unsigned target_
 
 uint32_t DloDirtyDisplay::scaled_line_hash(unsigned width, unsigned target_width)
 {
+    PG_PERF_SCOPE(hash_scale_cycles);
+    PG_PERF_ADD(hash_scale_lines);
     if (target_width == width) {
         return measure_line_hash(line_buffer_, target_width);
     }
@@ -324,6 +327,8 @@ DloDirtyDisplay::LineMeasure DloDirtyDisplay::scaled_line_hash_and_fill(unsigned
                                                                         unsigned target_width,
                                                                         unsigned fill_stop_bytes)
 {
+    PG_PERF_SCOPE(hash_scale_cycles);
+    PG_PERF_ADD(hash_scale_lines);
     if (target_width == width) {
         return measure_line_hash_and_fill(line_buffer_, target_width, fill_stop_bytes);
     }
@@ -704,6 +709,7 @@ bool DloDirtyDisplay::page_is_current(unsigned page) const
 
 uint32_t DloDirtyDisplay::next_content_generation()
 {
+    PG_PERF_ADD(output_generations);
     ++content_generation;
     if (content_generation == 0) {
         ++content_generation;
@@ -1190,6 +1196,7 @@ void DloDirtyDisplay::draw_line(RenderContext *ctx,
                                 unsigned width,
                                 uint32_t rendered_version)
 {
+    PG_PERF_SCOPE(draw_line_cycles);
     if (!ctx || !ctx->pGC || !line_buffer_ || !frame_valid ||
         buffer_line >= max_lines_ || width == 0 || src_line >= source_height) {
         return;
@@ -1270,6 +1277,7 @@ void DloDirtyDisplay::draw_line(RenderContext *ctx,
     if (kEnableDirtyLineSkip &&
         line_hash_[page][buffer_line] == hash &&
         line_width_[page][buffer_line] == target_width) {
+        PG_PERF_ADD(hash_skipped_lines);
         clear_line_dirty(page, buffer_line, rendered_version);
         return;
     }
@@ -1297,6 +1305,7 @@ void DloDirtyDisplay::draw_line(RenderContext *ctx,
                       screen_y0,
                       target_width,
                       target_height_px)) {
+            PG_PERF_ADD(adjacent_copied_lines);
             line_hash_[page][buffer_line] = hash;
             line_width_[page][buffer_line] = (uint16_t)target_width;
             clear_line_dirty(page, buffer_line, rendered_version);
@@ -1325,6 +1334,7 @@ void DloDirtyDisplay::draw_line(RenderContext *ctx,
          !kEnableUploadVsFillSelection ||
          transfer_total_bytes < fill_total_bytes) &&
         copy_line_raw(ctx, screen_y0, screen_y1, target_width)) {
+        PG_PERF_ADD(uploaded_lines);
         clear_line_dirty(page, buffer_line, rendered_version);
         return;
     }
@@ -1371,6 +1381,11 @@ void DloDirtyDisplay::draw_line(RenderContext *ctx,
 
 bool DloDirtyDisplay::should_skip_line(unsigned line)
 {
+#if PICOGRAPH_PROFILE_SKIP_PIXELS
+    // Diagnostic control C: advance the emulated VGA state with the existing
+    // skipped-line path, without generating pixels or sending display data.
+    return true;
+#endif
     if (!render_full_frame && full_render_dirty_pending()) {
         render_frame = true;
         render_full_frame = true;
@@ -1457,6 +1472,11 @@ void DloDirtyDisplay::publish_frame(int new_first_line,
                             draw_page_needs_current_contents &&
                             clone_source_available;
     render_frame = render_full_frame || dirty;
+    if (render_full_frame) {
+        PG_PERF_ADD(full_frames);
+    } else if (render_frame) {
+        PG_PERF_ADD(partial_frames);
+    }
 
     // Geometry stability for dynamic mode selection: the counter only grows
     // while the guest publishes identical dimensions frame after frame.

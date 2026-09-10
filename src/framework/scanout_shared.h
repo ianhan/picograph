@@ -6,6 +6,7 @@
 #include "hardware/timer.h"
 
 #include "modules/dlodirty.h"
+#include "framework/perf.h"
 #include "framework/vram_dirty.h"
 
 extern "C" PGC GCDisplay(void);
@@ -89,6 +90,8 @@ inline void advance_state(Dev &dev, DloDirtyDisplay::RenderContext *ctx, PollFn 
         dev.timing_started = true;
     }
     if ((int32_t)(now - dev.next_poll_us) > kMaxCatchupUs) {
+        PG_PERF_ADD(lag_clamps);
+        PG_PERF_ADD(lag_dropped_us, now - dev.next_poll_us - (uint32_t)kMaxCatchupUs);
         dev.next_poll_us = now - (uint32_t)kMaxCatchupUs;
     }
 

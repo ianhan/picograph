@@ -25,7 +25,7 @@ def main():
         common = [os.environ.get("CXX", "c++"), "-std=c++17", "-O2", "-Wall", "-Wextra",
                   "-fsanitize=undefined", "-fno-sanitize-recover=all",
                   "-I", str(scratch), "-I", str(root / "tests"), "-I", str(root / "include"),
-                  "-I", str(generated), "-I", str(root / "lib/picomem2_psram")]
+                  "-I", str(root / "src"), "-I", str(generated), "-I", str(root / "lib/picomem2_psram")]
         for clock in (280000, 360000):
             executable = scratch / f"bus-{clock}"
             subprocess.run(common + [f"-DPICOGRAPH_SYS_CLK_KHZ={clock}",
